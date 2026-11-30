@@ -256,6 +256,14 @@ def load(file_path: pathlib.Path | str, flatten: bool = True) -> tuple[dict, dic
 
     if flatten:
         for _sensor_name, sensor_dict in record.items():
+            sampling_rate = properties[_sensor_name]["sampling"]
+            if sampling_rate == 0:
+                continue  # No need to flatten if sampling rate is 0 (no sampling)
+            if sampling_rate < 0:
+                raise ValueError(
+                    f"Invalid sampling rate for sensor {_sensor_name}: {sampling_rate}."
+                )
+
             n_samples = 1
             for key, samples in sensor_dict.items():
                 if samples.ndim == 1:
@@ -268,8 +276,19 @@ def load(file_path: pathlib.Path | str, flatten: bool = True) -> tuple[dict, dic
             if n_samples == 1:
                 continue
 
+            dT = n_samples / sampling_rate * 1e3  # in milliseconds
+
             timestamps = sensor_dict["timestamps"]
             delta_t = np.diff(timestamps)
+
+            missing_samples = np.where(delta_t > dT)[0]
+            if len(missing_samples) > 0:
+                logging.warning(
+                    f"Missing samples detected for sensor {_sensor_name}: {len(missing_samples)}"
+                )
+                logging.warning(f"Missing sample indices: {missing_samples}")
+            delta_t[missing_samples] = dT
+
             delta_t = np.append(delta_t, delta_t[-1])
 
             delta_t = delta_t.reshape(-1, 1) / n_samples * np.arange(n_samples).reshape(1, -1)

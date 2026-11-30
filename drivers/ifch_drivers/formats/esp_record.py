@@ -118,24 +118,95 @@ class ESPRecordConverter:
         self.esp_filenames = False
 
         self._time_corrections = {}
+        self._chunks = collections.defaultdict(list)
 
-    def _append_chunk(self, chunk):
+    def _append_chunk(self, chunk, source=None):
         if self.record is None:
             raise RuntimeError("Record is None, cannot append chunk")
 
         self._patch_timestamps(chunk)
 
         for sensor, sensor_dict in chunk.items():
-            if sensor not in self.record:
-                self.record[sensor] = sensor_dict
-
+            # First check that the timestamps are present and aligned with the other columns
+            if sensor_dict["timestamps"]:
+                timestamps = sensor_dict["timestamps"]
+                if any(len(values) != len(timestamps) for values in sensor_dict.values()):
+                    raise ValueError(f"Unaligned columns for sensor {sensor} in {source}")
+                self._chunks[sensor].append((source, sensor_dict))
             else:
-                # Discard duplicates in incoming data
-                last_time = self.record[sensor]["timestamps"][-1]
-                overlap_index = bisect.bisect_right(sensor_dict["timestamps"], last_time)
+                logging.warning("Missing timestamps for sensor %s in %s, skipping", sensor, source)
 
-                for column, values in sensor_dict.items():
-                    self.record[sensor][column].extend(values[overlap_index:])
+    def _merge_sensor_chunks(self, sensor, chunks):
+        if self.record is None:
+            raise RuntimeError("Record is None, cannot merge chunks")
+
+        chunks.sort(key=lambda item: item[1]["timestamps"][0])
+        self.record[sensor] = chunks[0][1]
+        existing = self.record[sensor]
+
+        for source, sensor_dict in chunks[1:]:
+            if existing.keys() != sensor_dict.keys():
+                raise ValueError(f"Mismatched columns for sensor {sensor} in {source}")
+
+            timestamps = sensor_dict["timestamps"]
+            overlap_index = bisect.bisect_right(timestamps, existing["timestamps"][-1])
+            existing_index = bisect.bisect_left(existing["timestamps"], timestamps[0])
+
+            missing_count = 0
+            conflict_count = 0
+            first_missing = None
+            first_conflict = None
+
+            for index in range(overlap_index):
+                timestamp = timestamps[index]
+                while (
+                    existing_index < len(existing["timestamps"])
+                    and existing["timestamps"][existing_index] < timestamp
+                ):
+                    existing_index += 1
+
+                if (
+                    existing_index == len(existing["timestamps"])
+                    or existing["timestamps"][existing_index] != timestamp
+                ):
+                    missing_count += 1
+                    if first_missing is None:
+                        first_missing = timestamp
+                elif any(
+                    existing[column][existing_index] != values[index]
+                    for column, values in sensor_dict.items()
+                    if column != "timestamps"
+                ):
+                    conflict_count += 1
+                    if first_conflict is None:
+                        first_conflict = timestamp
+
+            if missing_count:
+                logging.warning(
+                    "%s: %s unmatched overlapping timestamps for sensor %s discarded, first: %s",
+                    source,
+                    missing_count,
+                    sensor,
+                    first_missing,
+                )
+            if conflict_count:
+                logging.error(
+                    "%s: %s conflicting overlapping values for sensor %s, "
+                    "keeping existing data, first timestamp: %s",
+                    source,
+                    conflict_count,
+                    sensor,
+                    first_conflict,
+                )
+                raise ValueError(f"Conflicting overlapping values for sensor {sensor} in {source}")
+
+            for column, values in sensor_dict.items():
+                existing[column].extend(values[overlap_index:])
+
+    def _merge_chunks(self):
+        for sensor, chunks in self._chunks.items():
+            self._merge_sensor_chunks(sensor, chunks)
+        self._chunks.clear()
 
     def _patch_timestamps(self, chunk):
         # Patches the timestamps in case of a reboot
@@ -171,6 +242,7 @@ class ESPRecordConverter:
     async def _read_data_async(self):
         logging.info("Reading record data from %s", self.record_path)
         self.record = {}
+        self._chunks.clear()
 
         if self.checkpoints is None:
             self._read_checkpoints()
@@ -210,17 +282,22 @@ class ESPRecordConverter:
 
             sbem_ext = "S" if self.esp_filenames else "sbem"
             sbem_files = sorted(
-                self.record_path.glob(f"{chunk_id:03d}.{sbem_ext}*"),
+                self.record_path.glob(f"{chunk_id:03d}*.{sbem_ext}*"),
                 key=lambda p: p.name,
             )
 
-            if len(sbem_files) > 1:
-                for sbem_file in sbem_files[1:]:
+            if not sbem_files:
+                logging.warning("Missing SBEM file for chunk ID: %s", chunk_id)
+            else:
+                for sbem_file in sbem_files:
                     await asyncio.sleep(0)
-                    logging.warning("Backup SBEM file found: %s", sbem_file.name)
+                    if not sbem_file.name.endswith(sbem_ext):
+                        logging.warning("Backup SBEM file found: %s", sbem_file.name)
+                    else:
+                        logging.info("Decoding SBEM file: %s", sbem_file.name)
                     try:
                         sbem_decoded = sbem_decoder.decode(sbem_file)
-                        self._append_chunk(sbem_decoded)
+                        self._append_chunk(sbem_decoded, sbem_file.name)
                     except Exception as e:
                         logging.warning(
                             "Error decoding SBEM file %s: %s, skipping",
@@ -228,44 +305,33 @@ class ESPRecordConverter:
                             e,
                         )
 
-            if not sbem_files:
-                logging.warning("Missing SBEM file for chunk ID: %s", chunk_id)
-            else:
-                await asyncio.sleep(0)
-                logging.info("Decoding SBEM file: %s", sbem_files[0].name)
-                try:
-                    sbem_decoded = sbem_decoder.decode(sbem_files[0])
-                    self._append_chunk(sbem_decoded)
-                except Exception as e:
-                    logging.warning(
-                        "Error decoding SBEM file %s: %s, skipping",
-                        sbem_files[0].name,
-                        e,
-                    )
-
             bin_ext = "B" if self.esp_filenames else "bin"
             bin_files = sorted(
                 self.record_path.glob(f"{chunk_id:03d}.{bin_ext}*"),
                 key=lambda p: p.name,
             )
-            if len(bin_files) > 1:
-                for bin_file in bin_files[1:]:
-                    await asyncio.sleep(0)
-                    logging.warning("Backup BIN file found: %s", bin_file.name)
-                    bin_decoded = bin_decoder.read(bin_file)
-                    self._append_chunk(bin_decoded)
 
             if not bin_files:
                 if chunk_id != max_id:
                     logging.warning("Missing BIN file for chunk ID: %s", chunk_id)
             else:
-                await asyncio.sleep(0)
-                logging.info("Decoding BIN file: %s", bin_files[0].name)
-                bin_decoded = bin_decoder.read(bin_files[0])
-                self._append_chunk(bin_decoded)
+                for bin_file in bin_files:
+                    await asyncio.sleep(0)
+                    if not bin_file.name.endswith(bin_ext):
+                        logging.warning("Backup BIN file found: %s", bin_file.name)
+                    else:
+                        logging.info("Decoding BIN file: %s", bin_file.name)
+                    bin_decoded = bin_decoder.read(bin_file)
+                    self._append_chunk(bin_decoded, bin_file.name)
+
+        for sensor, chunks in self._chunks.items():
+            await asyncio.sleep(0)
+            self._merge_sensor_chunks(sensor, chunks)
+        self._chunks.clear()
 
     def _read_data(self):
         self.record = {}
+        self._chunks.clear()
 
         if self.checkpoints is None:
             self._read_checkpoints()
@@ -304,12 +370,18 @@ class ESPRecordConverter:
                 key=lambda p: p.name,
             )
 
-            if len(sbem_files) > 1:
-                for sbem_file in sbem_files[1:]:
-                    logging.warning("Backup SBEM file found: %s", sbem_file.name)
+            if not sbem_files:
+                logging.warning("Missing SBEM file for chunk ID: %s", chunk_id)
+
+            else:
+                for sbem_file in sbem_files:
+                    if not sbem_file.name.endswith(sbem_ext):
+                        logging.warning("Backup SBEM file found: %s", sbem_file.name)
+                    else:
+                        logging.info("Decoding SBEM file: %s", sbem_file.name)
                     try:
                         sbem_decoded = sbem_decoder.decode(sbem_file)
-                        self._append_chunk(sbem_decoded)
+                        self._append_chunk(sbem_decoded, sbem_file.name)
                     except Exception as e:
                         logging.warning(
                             "Error decoding SBEM file %s: %s, skipping",
@@ -317,38 +389,24 @@ class ESPRecordConverter:
                             e,
                         )
 
-            if not sbem_files:
-                logging.warning("Missing SBEM file for chunk ID: %s", chunk_id)
-            else:
-                logging.info("Decoding SBEM file: %s", sbem_files[0].name)
-                try:
-                    sbem_decoded = sbem_decoder.decode(sbem_files[0])
-                    self._append_chunk(sbem_decoded)
-                except Exception as e:
-                    logging.warning(
-                        "Error decoding SBEM file %s: %s, skipping",
-                        sbem_files[0].name,
-                        e,
-                    )
-
             bin_ext = "B" if self.esp_filenames else "bin"
             bin_files = sorted(
-                self.record_path.glob(f"{chunk_id:03d}*.{bin_ext}*"),
+                self.record_path.glob(f"{chunk_id:03d}.{bin_ext}*"),
                 key=lambda p: p.name,
             )
-            if len(bin_files) > 1:
-                for bin_file in bin_files[1:]:
-                    logging.warning("Backup BIN file found: %s", bin_file.name)
-                    bin_decoded = bin_decoder.read(bin_file)
-                    self._append_chunk(bin_decoded)
-
             if not bin_files:
                 if chunk_id != max_id:
                     logging.warning("Missing BIN file for chunk ID: %s", chunk_id)
             else:
-                logging.info("Decoding BIN file: %s", bin_files[0].name)
-                bin_decoded = bin_decoder.read(bin_files[0])
-                self._append_chunk(bin_decoded)
+                for bin_file in bin_files:
+                    if not bin_file.name.endswith(bin_ext):
+                        logging.warning("Backup BIN file found: %s", bin_file.name)
+                    else:
+                        logging.info("Decoding BIN file: %s", bin_file.name)
+                    bin_decoded = bin_decoder.read(bin_file)
+                    self._append_chunk(bin_decoded, bin_file.name)
+
+        self._merge_chunks()
 
     def _read_metadata(self):
         logging.info("Reading metadata from %s", self.record_path)
