@@ -40,13 +40,17 @@ Then, to run an app, use the following directly in the app directory:
 uv run main.py
 ```
 
+To build your own executables, use `make` from this directory: `make all` builds every app, `make <app>` builds one (e.g. `make esp_logger`), `make dist` also collects the executables in `dist/`, and `make help` lists all targets. Existing executables are replaced.
+
 To build your own executable from an app directory:
 
 ```bash
-uv run pyinstaller --windowed main.py
+uv run pyinstaller --windowed --add-data "../common/assets;assets" main.py
 ```
 
 Use `--onefile` for a single binary. Startup time is usually longer.
+
+`--add-data` bundles the shared logo (`common/assets`); on Linux/macOS use `:` instead of `;` as separator.
 
 For **macOS**: we provide helper scripts to easily run the apps without
 requiring to manually open a terminal. These are located in each app directory,

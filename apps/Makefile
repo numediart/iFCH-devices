@@ -12,14 +12,21 @@ ifeq ($(OS),Windows_NT)
     MKDIR := cmd /C if not exist
     COPY := cmd /C copy /Y
     NPROC := $(NUMBER_OF_PROCESSORS)
+    DATA_SEP := ;
+    # $(1)=app dir, $(2)=exe name: remove previously built exe (app dist and central dist)
+    REMOVE_EXE = @if exist $(1)\dist\$(2).exe del /F /Q $(1)\dist\$(2).exe & if exist $(DIST_DIR)\$(2).exe del /F /Q $(DIST_DIR)\$(2).exe
 else
     DETECTED_OS := $(shell uname -s)
+    DATA_SEP := :
     RM := rm -f
     RMDIR := rm -rf
     MKDIR := mkdir -p
     COPY := cp
     NPROC := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)
 endif
+
+# Bundle the shared logo; main_window.py resolves it as <bundle root>/assets
+ADD_DATA := --add-data "../common/assets$(DATA_SEP)assets"
 
 # Enable parallel builds by default using all available cores
 MAKEFLAGS += -j$(NPROC)
@@ -30,22 +37,26 @@ all: $(APPS)
 # Individual app targets
 ecg_viewer:
 	@echo "Building iFCH ECG Viewer..."
-	cd ecg_viewer && uv run pyinstaller --onefile --windowed --name iFCH_ECG_Viewer main.py
+	$(call REMOVE_EXE,ecg_viewer,iFCH_H5_ECG_Viewer)
+	cd ecg_viewer && uv run pyinstaller --onefile --windowed $(ADD_DATA) --name iFCH_H5_ECG_Viewer main.py
 	@echo "✓ iFCH ECG Viewer built"
 
 esp_logger:
 	@echo "Building iFCH ESP Logger..."
-	cd esp_logger && uv run pyinstaller --onefile --windowed --name iFCH_ESP_Logger_Control main.py
+	$(call REMOVE_EXE,esp_logger,iFCH_ESP_Logger_Control)
+	cd esp_logger && uv run pyinstaller --onefile --windowed $(ADD_DATA) --name iFCH_ESP_Logger_Control main.py
 	@echo "✓ iFCH ESP Logger built"
 
 movesense_logger:
 	@echo "Building iFCH Movesense Logger..."
-	cd movesense_logger && uv run pyinstaller --onefile --windowed --name iFCH_Movesense_Logger main.py
+	$(call REMOVE_EXE,movesense_logger,iFCH_Movesense_Logger)
+	cd movesense_logger && uv run pyinstaller --onefile --windowed $(ADD_DATA) --name iFCH_Movesense_Logger main.py
 	@echo "✓ iFCH Movesense Logger built"
 
 multi_movesense:
 	@echo "Building iFCH Multi Movesense..."
-	cd multi_movesense && uv run pyinstaller --onefile --windowed --name iFCH_Multi_Movesense main.py
+	$(call REMOVE_EXE,multi_movesense,iFCH_Multi_Movesense_Streamer)
+	cd multi_movesense && uv run pyinstaller --onefile --windowed $(ADD_DATA) --name iFCH_Multi_Movesense_Streamer main.py
 	@echo "✓ iFCH Multi Movesense built"
 
 # Collect all built binaries to a central dist folder
