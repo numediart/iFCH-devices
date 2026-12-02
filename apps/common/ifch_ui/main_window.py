@@ -10,10 +10,13 @@ import sys
 from collections.abc import Callable
 from typing import Any
 
-from PySide6.QtCore import QSettings, Qt, Slot
+from PySide6.QtCore import QSettings, QSize, Qt, Slot
+from PySide6.QtGui import QPainter, QPaintEvent
+from PySide6.QtPdf import QPdfDocument
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
+    QHBoxLayout,
     QMessageBox,
     QStackedWidget,
     QVBoxLayout,
@@ -23,6 +26,37 @@ from PySide6.QtWidgets import (
 from .styles import GREY_BUTTON
 from .views import ViewSpec
 from .widgets import WidgetFactory
+
+SPONSOR_LOGO_PATH = pathlib.Path(__file__).parent.parent / "assets" / "umons-logo.pdf"
+SPONSOR_LOGO_HEIGHT = 64
+TOP_ROW_PADDING = 10
+
+
+class _SponsorLogo(QWidget):
+    """Render the PDF at the current display's pixel density."""
+
+    def __init__(self, document: QPdfDocument, parent: QWidget):
+        super().__init__(parent)
+        self._document = document
+        self._document.setParent(self)
+        page_size = document.pagePointSize(0)
+        width = round(SPONSOR_LOGO_HEIGHT * page_size.width() / page_size.height())
+        self.setFixedSize(width, SPONSOR_LOGO_HEIGHT)
+
+    def paintEvent(self, event: QPaintEvent):
+        ratio = self.devicePixelRatioF()
+        bounds = self.contentsRect()
+        image = self._document.render(
+            0, QSize(round(bounds.width() * ratio), round(bounds.height() * ratio))
+        )
+        if image.isNull():
+            logging.getLogger(__name__).warning(
+                "Could not render sponsor logo: %s", SPONSOR_LOGO_PATH
+            )
+            return
+        image.setDevicePixelRatio(ratio)
+        painter = QPainter(self)
+        painter.drawImage(bounds.topLeft(), image)
 
 
 def run_async_app(window_type):
@@ -60,12 +94,17 @@ class BaseMainWindow(QWidget):
         self.resize(*size)
 
         self.settings = settings
-        main_layout = QVBoxLayout(self)
+        self.main_layout = QVBoxLayout(self)
+        self.top_row = QHBoxLayout()
+        padding = TOP_ROW_PADDING
+        self.top_row.setContentsMargins(padding, padding, padding, padding)
+        self.main_layout.addLayout(self.top_row)
+        self._add_sponsor_logo(self.top_row)
+
         if settings_view is None:
             self.settings_view = None
             self.settings_stack = None
             self.settings_button = None
-            self._main_layout = main_layout
         else:
             self.settings_view = settings_view
             self.settings_stack = QStackedWidget(self)
@@ -75,17 +114,38 @@ class BaseMainWindow(QWidget):
             self.settings_view.close_button.clicked.connect(self.handle_settings_close)
             if hasattr(self.settings_view, "sensors_changed"):
                 self.settings_view.sensors_changed.connect(self.save_sensor_settings)
-            main_layout.addWidget(self.settings_stack)
+            self.main_layout.addWidget(self.settings_stack)
+
+    def _add_sponsor_logo(self, layout):
+        """Show the sponsor logo at the top left, above every view."""
+        document = QPdfDocument(self)
+        error = document.load(str(SPONSOR_LOGO_PATH))
+        if error != QPdfDocument.Error.None_ or document.pageCount() == 0:
+            logging.getLogger(__name__).warning(
+                "Could not load sponsor logo %s: %s", SPONSOR_LOGO_PATH, error
+            )
+            document.deleteLater()
+            return
+        page_size = document.pagePointSize(0)
+        if page_size.width() <= 0 or page_size.height() <= 0:
+            logging.getLogger(__name__).warning(
+                "Invalid sponsor logo page size: %s", SPONSOR_LOGO_PATH
+            )
+            document.deleteLater()
+            return
+        logo = _SponsorLogo(document, self)
+        layout.addWidget(logo, alignment=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
 
     def set_main_content(self, widget: QWidget):
         """Install the main content below the settings action."""
         if self.settings_stack is None:
-            self._main_layout.addWidget(widget)
+            self.main_layout.addWidget(widget)
             return
 
         content = QWidget(self)
         layout = QVBoxLayout(content)
-        layout.addWidget(self.settings_button, alignment=Qt.AlignmentFlag.AlignRight)
+        self.top_row.addStretch()
+        self.top_row.addWidget(self.settings_button, alignment=Qt.AlignmentFlag.AlignTop)
         layout.addWidget(widget)
         self.settings_stack.addWidget(content)
         self.settings_stack.setCurrentWidget(content)
