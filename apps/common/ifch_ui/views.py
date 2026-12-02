@@ -30,6 +30,7 @@ from .styles import (
     PURPLE_BUTTON,
     PURPLE_L,
     RED_L,
+    SUB_TITLE_SPACING,
     TITLE_SPACING,
     ButtonStyle,
 )
@@ -208,11 +209,11 @@ class InfoView(BaseView):
 
     status_label: QLabel
 
-    def __init__(self):
+    def __init__(self, title="Title", status_text="Status"):
         super().__init__(
-            title="Title",
+            title=title,
             title_color=BLUE_L,
-            status_text="Make sure your Movesense device is powered on and in range",
+            status_text=status_text,
         )
 
 
@@ -252,20 +253,21 @@ class SettingsView(BaseView):
         self,
         version: str,
         *,
-        advanced_buttons: Sequence[MessageButton] = (),
         on_output_dir_selected: Callable[[], None] | None = None,
         default_sensor_settings: dict,
     ):
         self.version = version
-        self._advanced_buttons = list(advanced_buttons)
         self._on_output_dir_selected = on_output_dir_selected
-        self.advanced_buttons = {}
         if default_sensor_settings is None:
             raise ValueError("default_sensor_settings must be provided")
         self.default_sensor_settings = default_sensor_settings
         self._sensor_selection_enabled = True
         super().__init__(title="Settings", title_color=GREY_M, max_width=700)
         self._apply_sensor_settings(self.default_sensor_settings)
+
+    def _setup_additional_content(self):
+        """Override this to add view-specific content."""
+        pass
 
     def _setup_content(self):
         dir_label = WidgetFactory.create_status_label(
@@ -285,6 +287,7 @@ class SettingsView(BaseView):
 
         sensors_title = WidgetFactory.create_status_label("Sensor configuration", bold=True)
         self.main_layout.addWidget(sensors_title)
+        self.main_layout.addSpacing(SUB_TITLE_SPACING)
         self.sensor_lock_message = WidgetFactory.create_status_label(
             "Can only be changed before any device is connected.",
             word_wrap=True,
@@ -326,7 +329,6 @@ class SettingsView(BaseView):
         )
         self.reset_sensors_button.clicked.connect(self.reset_sensor_settings)
         self.main_layout.addWidget(self.reset_sensors_button, alignment=Qt.AlignmentFlag.AlignRight)
-        self.main_layout.addSpacing(TITLE_SPACING)
 
         for widget in (
             self.ecg_enabled,
@@ -342,26 +344,9 @@ class SettingsView(BaseView):
             widget.currentIndexChanged.connect(self._sensor_controls_changed)
         self._update_sensor_control_states()
 
-        if self._advanced_buttons:
-            self.main_layout.addWidget(
-                WidgetFactory.create_status_label("Advanced", bold=True),
-            )
-            for spec in self._advanced_buttons:
-                button = WidgetFactory.create_button(
-                    spec.text,
-                    spec.style,
-                    min_width=spec.min_width,
-                    min_height=spec.min_height,
-                )
-                button.setEnabled(spec.enabled)
-                if spec.tooltip:
-                    button.setToolTip(spec.tooltip)
-                if spec.fixed_width is not None:
-                    button.setFixedWidth(spec.fixed_width)
-                self.advanced_buttons[spec.key] = button
-                setattr(self, f"{spec.key}_button", button)
-                self.main_layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignCenter)
-            self.main_layout.addSpacing(TITLE_SPACING)
+        self._setup_additional_content()
+
+        self.main_layout.addSpacing(TITLE_SPACING)
 
         self.close_button = WidgetFactory.create_button("Close", BLUE_BUTTON)
         self.main_layout.addWidget(self.close_button, alignment=Qt.AlignmentFlag.AlignCenter)

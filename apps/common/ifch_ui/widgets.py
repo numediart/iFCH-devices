@@ -207,13 +207,14 @@ class WidgetFactory:
         italics: bool = False,
         bold: bool = False,
         alignment: Qt.AlignmentFlag = Qt.AlignmentFlag.AlignCenter,
+        color: str = GREY_D,
     ) -> QLabel:
         """Create a status label with standard styling."""
         label = QLabel(text)
         label.setStyleSheet(f"""
             QLabel {{
                 font-size: 16px;
-                color: {GREY_D};
+                color: {color};
                 font-style: {"italic" if italics else "normal"};
                 font-weight: {"bold" if bold else "normal"};
             }}

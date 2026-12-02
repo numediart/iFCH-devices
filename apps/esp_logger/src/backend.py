@@ -211,6 +211,12 @@ class Backend:
             return False
 
         self.ui.settings_view.set_sensor_selection_enabled(False)
+        dev_serial, dev_firm = self.device.device_info.split(";")
+        self.ui.update_device_info(esp=dev_serial, esp_version=dev_firm)
+        self.ui.settings_view.device_info_label.setText(
+            f"Controller ID: {dev_serial} | Firmware: {dev_firm}"
+        )
+        self.ui.settings_view.device_info_label.show()
         # Watch for physical disconnect; only enqueues CmdOnDisconnected
         if self._disconnect_watch:
             self._disconnect_watch.cancel()
@@ -275,6 +281,8 @@ class Backend:
 
         self.device = None
         self.time_origin = None
+        self.ui.settings_view.device_info_label.clear()
+        self.ui.settings_view.device_info_label.hide()
 
     async def clear_state(self):
         self.record_files = None
@@ -557,6 +565,7 @@ class CmdStreamDevice:
             await back.show_error()
             return
         hello = hello.split(";")
+        mov_version = " v".join(hello[-2:])
 
         is_valid = await retry(back.device.validate_mov_version)
         if is_valid is None:
@@ -565,8 +574,6 @@ class CmdStreamDevice:
             return
 
         elif not is_valid:
-            app_version = hello[-1]
-
             min_version = await retry(back.device.get_min_version)
             if min_version is None:
                 logging.warning("Failed to get Movesense min version")
@@ -577,16 +584,16 @@ class CmdStreamDevice:
 
             await back.show_error(
                 "Movesense firmware too old",
-                f"Movesense firmware version {app_version} on your device is too old.\n"
+                f"Movesense firmware version {mov_version} on your device is too old.\n"
                 f"Minimum required version is {min_version}. Please update the Movesense firmware.",
             )
             return
 
-        device_version = hello[1]
-        if not device_version.upper().endswith("FLASH"):
+        mov_variant = hello[1]
+        if not mov_variant.upper().endswith("FLASH"):
             await back.show_error(
                 "Incompatible Movesense device",
-                f"Device {parts[0]} is a {device_version}.\n"
+                f"Device {parts[0]} is a {mov_variant}.\n"
                 f"This software only supports the Movesense Flash. "
                 f"Please switch to a compatible device.",
             )
@@ -623,7 +630,7 @@ class CmdStreamDevice:
             await back.show_error()
             return
 
-        back.ui.update_device_info(mov=self.device.split(";")[0])
+        back.ui.update_device_info(mov=self.device.split(";")[0], mov_version=mov_version)
         back.ui.set_state(UIState.MONITORING)
 
         # Kick battery/info updates

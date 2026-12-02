@@ -23,6 +23,7 @@ from ifch_ui import (
     PURPLE_M,
     RED_BUTTON,
     RED_D,
+    TITLE_SPACING,
     BaseMessageView,
     BaseView,
     ButtonStyle,
@@ -108,18 +109,6 @@ class SettingsView(ifch_ui.SettingsView):
     def __init__(self, *, on_output_dir_selected=None):
         super().__init__(
             __version__,
-            advanced_buttons=[
-                MessageButton(
-                    "logs",
-                    "Manual log download",
-                    ORANGE_BUTTON,
-                    tooltip=(
-                        "Available when the iFCH device is connected and not recording or "
-                        "downloading."
-                    ),
-                    enabled=False,
-                )
-            ],
             on_output_dir_selected=on_output_dir_selected,
             default_sensor_settings={
                 "ecg_enabled": True,
@@ -130,6 +119,29 @@ class SettingsView(ifch_ui.SettingsView):
                 "scg_frequency": 13,
             },
         )
+
+    def _setup_additional_content(self):
+        """Override this to add view-specific content."""
+
+        self.main_layout.addSpacing(TITLE_SPACING)
+        self.main_layout.addWidget(
+            WidgetFactory.create_status_label("Advanced", bold=True),
+        )
+        button = WidgetFactory.create_button(
+            "Manual log download",
+            ORANGE_BUTTON,
+        )
+        button.setEnabled(False)
+        button.setToolTip(
+            "Available when the iFCH device is connected and not recording or downloading."
+        )
+        self.logs_button = button
+        self.main_layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        self.main_layout.addSpacing(BUTTON_SPACING)
+        self.device_info_label = WidgetFactory.create_status_label("Device ID:", selectable=True)
+        self.device_info_label.hide()
+        self.main_layout.addWidget(self.device_info_label)
 
 
 # ----------------------------------------------------------------------
@@ -218,8 +230,11 @@ class MonitoringView(QWidget):
     """Live-monitoring view with ECG plot and device information."""
 
     STATE_FIELDS = [
+        ("esp", "Controller ID"),
+        ("esp_version", "Controller firmware"),
         ("bat", "Controller battery"),
-        ("mov", "Movesense id"),
+        ("mov", "Movesense ID"),
+        ("mov_version", "Movesense firmware"),
         ("mov_bat", "Movesense battery"),
     ]
     PLOT_DURATION = 10
