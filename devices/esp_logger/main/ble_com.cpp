@@ -533,9 +533,9 @@ static int gap_event_callback(struct ble_gap_event *event, void *arg)
                  event->notify_rx.attr_handle,
                  OS_MBUF_PKTLEN(event->notify_rx.om));
 
-        size_t len = event->notify_rx.om->om_len;
+        size_t len = OS_MBUF_PKTLEN(event->notify_rx.om);
 
-        if (len > NOTIF_LEN)
+        if (len >= NOTIF_LEN)
         {
             logError("BLE_GAP_EVENT_NOTIFY_RX", "Notification length exceeds buffer size: %d > %d",
                      len, NOTIF_LEN);
@@ -544,7 +544,12 @@ static int gap_event_callback(struct ble_gap_event *event, void *arg)
 
         uint8_t rxNotify[NOTIF_LEN];
         rxNotify[0] = len; // First byte is the length of the notification
-        os_mbuf_copydata(event->notify_rx.om, 0, len, rxNotify + 1);
+        int rc = os_mbuf_copydata(event->notify_rx.om, 0, len, rxNotify + 1);
+        if (rc != 0)
+        {
+            logError("BLE_GAP_EVENT_NOTIFY_RX", "Failed to copy notification: %d", rc);
+            return BLE_HS_EBADDATA;
+        }
 
         // Route incoming notifications by characteristic handle to dedicated firmware queues.
         if (event->notify_rx.attr_handle == response_char_handle)
