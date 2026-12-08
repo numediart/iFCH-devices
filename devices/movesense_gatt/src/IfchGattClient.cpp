@@ -1205,7 +1205,7 @@ void IfchGattClient::onGetResult(wb::RequestId requestId,
         DEBUGLOG("Sending from get. size: %d", stream.length());
 
         // Only send data if the client is still connected
-        if (mLogFetchReference != 0)
+        if (mLogFetchReference != 0 && stream.length() > 0)
         {
             handleSendingLogbookData(stream.data, stream.length());
         }
