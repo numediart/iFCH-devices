@@ -6,3 +6,4 @@ uv.lock
 dist/
 *.pyc
 .env
+.vscode/
