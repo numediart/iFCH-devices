@@ -137,6 +137,8 @@ IfchGattClient::IfchGattClient() : ResourceClient(WBDEBUG_NAME(__FUNCTION__), WB
                                    mDataloggerTransitionPending(false),
                                    mLogFetchInProgress(false),
                                    mLogPaused(false),
+                                   mRotationTimeRequestId(wb::ID_INVALID_REQUEST),
+                                   mResumeRotationRequestId(wb::ID_INVALID_REQUEST),
                                    mLogRotationInterval(0),
                                    mCounter(0),
                                    mLogListReference(0),
@@ -240,7 +242,6 @@ void IfchGattClient::stopModule()
     stopTimer(mIndicateTimeoutTimer);
     stopTimer(mLogRotationTimer);
     stopTimer(mLowPowerOffTimer);
-    stopTimer(mLogRotationTimer);
 
     mShutdownTimer = wb::ID_INVALID_TIMER;
     mIndicateTimer = wb::ID_INVALID_TIMER;
@@ -1448,6 +1449,24 @@ void IfchGattClient::onSubscribeResult(wb::RequestId requestId,
 {
     DEBUGLOG("onSubscribeResult() resourceId: %u, resultCode: %d", resourceId, resultCode);
 
+    if (requestId == mRotationTimeRequestId)
+    {
+        if (resultCode >= 400)
+        {
+            DEBUGLOG("Rotation time subscription failed: %d", resultCode);
+        }
+        else
+        {
+            wb::Result result = asyncUnsubscribe(WB_RES::LOCAL::TIME_DETAILED(),
+                                                 AsyncRequestOptions(&mRotationTimeRequestId, 0, true));
+            if (result >= 400)
+            {
+                DEBUGLOG("Failed to request rotation time unsubscription: %d", result);
+            }
+        }
+        return;
+    }
+
     switch (resourceId.localResourceId)
     {
     case WB_RES::LOCAL::COMM_BLE_PEERS::LID:
@@ -1708,14 +1727,27 @@ void IfchGattClient::tryResumePausedLog()
         DEBUGLOG("Cannot resume log - log fetch is in progress");
         return;
     }
+    if (mResumeRotationRequestId != wb::ID_INVALID_REQUEST)
+    {
+        DEBUGLOG("Cannot resume log - previous resume rotation is still pending");
+        return;
+    }
 
     // Rotate the log file before resuming
-    asyncPost(WB_RES::LOCAL::MEM_LOGBOOK_ENTRIES(), AsyncRequestOptions(NULL, 0, true));
+    wb::Result result = asyncPost(WB_RES::LOCAL::MEM_LOGBOOK_ENTRIES(),
+                                  AsyncRequestOptions(&mResumeRotationRequestId, 0, true));
+    if (result >= 400)
+    {
+        mResumeRotationRequestId = wb::ID_INVALID_REQUEST;
+        DEBUGLOG("Error requesting resume log rotation: %d", result);
+    }
 
     DEBUGLOG("Resuming paused log");
+
     mDataloggerTargetState = WB_RES::DataLoggerStateValues::DATALOGGER_LOGGING;
     mDataloggerTransitionPending = true;
     mLogPaused = false;
+
     asyncPut(WB_RES::LOCAL::MEM_DATALOGGER_STATE(), AsyncRequestOptions::Empty, WB_RES::DataLoggerStateValues::DATALOGGER_LOGGING);
 }
 
@@ -2017,6 +2049,48 @@ void IfchGattClient::onPostResult(wb::RequestId requestId,
         else
         {
             DEBUGLOG("Error starting BLE advertising: %d", resultCode);
+        }
+        break;
+    }
+    case WB_RES::LOCAL::MEM_LOGBOOK_ENTRIES::LID:
+    {
+        // This is the result of a log rotation request
+
+        // If this is a resume log rotation request, no need to do anything
+        if (mResumeRotationRequestId != wb::ID_INVALID_REQUEST && requestId == mResumeRotationRequestId)
+        {
+            mResumeRotationRequestId = wb::ID_INVALID_REQUEST;
+            if (resultCode >= 400)
+            {
+                DEBUGLOG("Error starting resume log rotation: %d", resultCode);
+            }
+            else
+            {
+                DEBUGLOG("Resume log rotation started successfully");
+            }
+            return;
+        }
+
+        // Else, briefly subscribe to /Time/Detailed to get the rotation time, then unsubscribe
+        if (resultCode < 400)
+        {
+            DEBUGLOG("Log rotation started successfully");
+            if (findDataSub(WB_RES::LOCAL::TIME_DETAILED::LID) != nullptr)
+            {
+                DEBUGLOG("Skipping rotation time subscription: /Time/Detailed is already subscribed");
+                return;
+            }
+
+            wb::Result result = asyncSubscribe(WB_RES::LOCAL::TIME_DETAILED(),
+                                               AsyncRequestOptions(&mRotationTimeRequestId, 0, true));
+            if (result >= 400)
+            {
+                DEBUGLOG("Failed to request rotation time subscription: %d", result);
+            }
+        }
+        else
+        {
+            DEBUGLOG("Error starting log rotation: %d", resultCode);
         }
         break;
     }

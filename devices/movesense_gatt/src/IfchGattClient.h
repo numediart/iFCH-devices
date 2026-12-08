@@ -125,6 +125,8 @@ private:
     bool mDataloggerTransitionPending;
     bool mLogFetchInProgress;
     bool mLogPaused;
+    wb::RequestId mRotationTimeRequestId;
+    wb::RequestId mResumeRotationRequestId;
     uint32_t mLogRotationInterval; // in milliseconds
     PowerState mPowerState;
 

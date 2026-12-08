@@ -76,6 +76,11 @@ Related notices are included in:
   This makes it much more stable to download logs from the device, and allows
   restarting from a checkpoint rather than from the start of a long recording
   in case of a connection loss.
+  After timer-driven rotation, the firmware briefly subscribes to
+  `/Time/Detailed` to request a time update. It skips this on resume or if that
+  resource is already manually subscribed.
+  `/Time/Detailed` must also be in the DataLogger configuration for the update
+  to be logged.
 - **Packet loss detection**: the custom firmware sends a validation message
   allowing to guarantee that all packets have been received at the end of a log
   download.
