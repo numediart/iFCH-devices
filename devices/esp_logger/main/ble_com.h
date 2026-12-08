@@ -13,8 +13,8 @@
 #define BLE_MTU 158
 #define NOTIF_LEN (BLE_MTU - 3 + 1) // +1 for the length byte
 #define BLE_SCAN_TIME 1000          // milliseconds
-#define BLE_SCAN_INTERVAL 500       // milliseconds
-#define BLE_SCAN_WINDOW 500         // milliseconds
+#define BLE_SCAN_INTERVAL 100       // milliseconds
+#define BLE_SCAN_WINDOW 100         // milliseconds
 #define BLE_TIMEOUT 3000            // milliseconds
 #define BLE_CONNECT_TIMEOUT 5000    // milliseconds
 #define GATT_DELAY 200              // milliseconds
