@@ -1315,7 +1315,65 @@ Response movListLogs(std::vector<uint32_t> &logIds)
 
     uint8_t reference = Commands::LIST_LOGS + REF_OFFSET_COMMAND;
 
-    Response response = writeMovesenseCommand(Commands::LIST_LOGS, reference, nullptr, 0, responseBuffer, &responseLength);
+    xQueueReset(logQueue);
+
+    bool success = writeMovesenseCommandNowait(Commands::LIST_LOGS, reference, nullptr, 0);
+    if (!success)
+    {
+        logError("movListLogs", "Failed to send list logs command");
+        return {Status::ERROR, Codes::BAD_GATEWAY};
+    }
+
+    uint32_t receivedAmount = 0;
+    while (true)
+    {
+        uint8_t logNotif[NOTIF_LEN];
+        if (xQueueReceive(logQueue, logNotif, pdMS_TO_TICKS(BLE_TIMEOUT)) == pdTRUE)
+        {
+            uint8_t len = logNotif[0];
+            if (len < 2)
+            {
+                logError("movListLogs", "Invalid log notification length: %d", len);
+            }
+            else if (logNotif[1] == Responses::DATA && logNotif[2] == reference)
+            {
+                if ((len - 2) % 12 != 0)
+                {
+                    logError("movListLogs", "Invalid log notification length: %d", len);
+                    return {Status::ERROR, Codes::NOT_ACCEPTABLE};
+                }
+                receivedAmount++;
+
+                if (len - 2 == 0)
+                {
+                    ESP_LOGI("movListLogs", "Received empty log notification");
+                    break;
+                }
+
+                for (uint8_t i = 0; i < len - 2; i += 12)
+                {
+                    uint32_t logId = (logNotif[3 + i + 3] << 24) | (logNotif[3 + i + 2] << 16) |
+                                     (logNotif[3 + i + 1] << 8) | logNotif[3 + i];
+                    logIds.push_back(logId);
+                    ESP_LOGI("movListLogs", "Received log ID: %" PRId32, logId);
+
+                    // We ignore the log size, the next 8 bytes
+                }
+            }
+            else
+            {
+                logError("movListLogs", "Unexpected log notification: Type %d, Reference %d -- Expected %d, %d",
+                         logNotif[1], logNotif[2], Responses::DATA, reference);
+            }
+        }
+        else
+        {
+            logError("movListLogs", "Failed to receive log notification");
+            return {Status::ERROR, Codes::REQUEST_TIMEOUT};
+        }
+    }
+
+    Response response = waitForMovesenseResponse(reference, responseBuffer, &responseLength);
 
     if (response.status != Status::SUCCESS)
     {
@@ -1333,48 +1391,10 @@ Response movListLogs(std::vector<uint32_t> &logIds)
                           (responseBuffer[1] << 8) | responseBuffer[0];
     ESP_LOGI("movListLogs", "Sent amount of logID packets: %" PRId32, sentAmount);
 
-    uint32_t receivedAmount = 0;
-    while (receivedAmount < sentAmount)
+    if (sentAmount != receivedAmount)
     {
-        uint8_t logNotif[NOTIF_LEN];
-        if (xQueueReceive(logQueue, logNotif, pdMS_TO_TICKS(BLE_TIMEOUT)) == pdTRUE)
-        {
-            uint8_t len = logNotif[0];
-            if (len < 2)
-            {
-                logError("movListLogs", "Invalid log notification length: %d", len);
-            }
-            else if (logNotif[1] == Responses::DATA && logNotif[2] == reference)
-            {
-                if ((len - 2) % 12 != 0)
-                {
-                    logError("movListLogs", "Invalid log notification length: %d", len);
-                    return {Status::ERROR, Codes::NOT_ACCEPTABLE};
-                }
-
-                for (uint8_t i = 0; i < len - 2; i += 12)
-                {
-                    uint32_t logId = (logNotif[3 + i + 3] << 24) | (logNotif[3 + i + 2] << 16) |
-                                     (logNotif[3 + i + 1] << 8) | logNotif[3 + i];
-                    logIds.push_back(logId);
-                    ESP_LOGI("movListLogs", "Received log ID: %" PRId32, logId);
-
-                    // We ignore the log size, the next 8 bytes
-                }
-
-                receivedAmount++;
-            }
-            else
-            {
-                logError("movListLogs", "Unexpected log notification: Type %d, Reference %d -- Expected %d, %d",
-                         logNotif[1], logNotif[2], Responses::DATA, reference);
-            }
-        }
-        else
-        {
-            logError("movListLogs", "Failed to receive log notification");
-            return {Status::ERROR, Codes::REQUEST_TIMEOUT};
-        }
+        logError("movListLogs", "Mismatch between sent and received logID packets: sent %" PRId32 ", received %" PRId32, sentAmount, receivedAmount);
+        return {Status::ERROR, Codes::NOT_ACCEPTABLE};
     }
 
     ESP_LOGI("movListLogs", "Received %d log IDs", logIds.size());
@@ -1390,6 +1410,8 @@ Response _movFetchLog(FILE *f, uint32_t logId)
         static_cast<uint8_t>((logId >> 8) & 0xFF),
         static_cast<uint8_t>((logId >> 16) & 0xFF),
         static_cast<uint8_t>((logId >> 24) & 0xFF)};
+
+    xQueueReset(logQueue);
 
     // Send the fetch log command, we will wait for the answer at the end
     bool success = writeMovesenseCommandNowait(Commands::FETCH_LOG, fetchReference, logIdBytes, sizeof(logIdBytes));

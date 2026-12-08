@@ -114,3 +114,8 @@ These commands are not inter-operable with the standard Movesense firmware.
 - Response characteristic uses indications (acknowledged at BLE level).
 - Firmware serializes indications through an internal queue to avoid loss.
 - Streaming and log transfer use notifications for throughput.
+- Valid `LIST_LOGS` and `FETCH_LOG` requests return 409 if either a listing or
+  a fetch is already in progress. A listing continues internally after
+  disconnect, so a reconnecting client may receive 409 until it finishes. If
+  logging was paused at disconnect, automatic resumption is deferred until the
+  listing finishes.

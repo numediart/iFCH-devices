@@ -819,11 +819,11 @@ class MovesenseGatt:
         if not self._is_ifch_firmware:
             log_list = []
 
-            result = await self.send_and_wait(GSPCommands.GET, data=b"/Mem/Logbook/entries\x00")
+            success, code, payload = await self.send_and_wait(
+                GSPCommands.GET, data=b"/Mem/Logbook/entries\x00"
+            )
 
             while True:
-                success, code, payload = result
-
                 if not success or not payload:
                     return None
 
@@ -842,14 +842,50 @@ class MovesenseGatt:
                 if code != StatusCodes.CONTINUE_100:
                     break
 
+                else:
+                    # TODO fix this when the standard firmware GSP is updated
+                    # Should call get again, with the last log_id as the offset
+                    # GSP protocol in the standard firmware does not support
+                    # passing parameters for now
+                    raise NotImplementedError(
+                        "Standard Movesense firmware does not support paginated log listing"
+                    )
+
             return log_list
 
         else:
             with self.log_listener():
                 reference = Commands.LIST_LOGS.value + 10
-                success, _, payload = await self.send_and_wait(Commands.LIST_LOGS, reference)
+                await self._send_command(Commands.LIST_LOGS, reference)
 
+                chunk_count = 0
+                log_list = []
+                while True:
+                    success, _, payload = await self._wait_for_message(reference, log_queue=True)
+
+                    if not success or payload is None:
+                        # Keep compatibility with older firmware that does not
+                        # send a completion message
+                        logging.warning("Timed out waiting for log lits")
+                        break
+
+                    if len(payload) % 12 != 0:
+                        logging.warning("Unexpected payload for LIST_LOGS data: %s", payload)
+                        return None
+
+                    chunk_count += 1
+
+                    if len(payload) == 0:
+                        break
+
+                    for i in range(0, len(payload), 12):
+                        log_id = int.from_bytes(payload[i : i + 4], byteorder="little")
+                        log_len = int.from_bytes(payload[i + 4 : i + 12], byteorder="little")
+                        log_list.append((log_id, log_len))
+
+                success, _, payload = await self._wait_for_message(reference)
                 if not success or not payload:
+                    logging.warning("No completion message after log list")
                     return None
 
                 if len(payload) != 4:
@@ -858,22 +894,13 @@ class MovesenseGatt:
 
                 num_logs_packets = int.from_bytes(payload, byteorder="little")
 
-                log_list = []
-                for _ in range(num_logs_packets):
-                    success, _, payload = await self._wait_for_message(reference, log_queue=True)
-
-                    if not success or payload is None:
-                        logging.warning("Incomplete log list received")
-                        return None
-
-                    if len(payload) % 12 != 0:
-                        logging.warning("Unexpected payload for LIST_LOGS data: %s", payload)
-                        return None
-
-                    for i in range(0, len(payload), 12):
-                        log_id = int.from_bytes(payload[i : i + 4], byteorder="little")
-                        log_len = int.from_bytes(payload[i + 4 : i + 12], byteorder="little")
-                        log_list.append((log_id, log_len))
+                if num_logs_packets != chunk_count:
+                    logging.warning(
+                        "Mismatch in log list chunk count received (%d) and sent (%d)",
+                        chunk_count,
+                        num_logs_packets,
+                    )
+                    return None
 
             return log_list
 

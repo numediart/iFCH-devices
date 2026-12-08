@@ -136,6 +136,7 @@ IfchGattClient::IfchGattClient() : ResourceClient(WBDEBUG_NAME(__FUNCTION__), WB
                                    mDataloggerTargetState(WB_RES::DataLoggerStateValues::DATALOGGER_INVALID),
                                    mDataloggerTransitionPending(false),
                                    mLogFetchInProgress(false),
+                                   mLogListInProgress(false),
                                    mLogPaused(false),
                                    mRotationTimeRequestId(wb::ID_INVALID_REQUEST),
                                    mResumeRotationRequestId(wb::ID_INVALID_REQUEST),
@@ -180,6 +181,7 @@ void IfchGattClient::resetInnerState()
     mDataLoggerState = WB_RES::DataLoggerStateValues::DATALOGGER_INVALID;
     mDataloggerTransitionPending = false;
     mLogFetchInProgress = false;
+    mLogListInProgress = false;
     mLogPaused = false;
     mLogRotationInterval = 0;
 
@@ -565,9 +567,9 @@ void IfchGattClient::handleIncomingCommand(const wb::Array<uint8> &commandData)
             return;
         }
 
-        if (mLogFetchReference != 0 || mLogFetchInProgress)
+        if (mLogFetchReference != 0 || mLogFetchInProgress || mLogListInProgress)
         {
-            // 409: Conflict, already fetching a log
+            // 409: Conflict, listing or fetching is already in progress
             uint8_t errorMsg[] = {Responses::COMMAND_RESULT, reference, Codes::CONFLICT, Status::ERROR};
             asyncPutIndicate(mResponseCharResource, AsyncRequestOptions(NULL, 0, true), errorMsg, sizeof(errorMsg));
             return;
@@ -867,20 +869,25 @@ void IfchGattClient::handleIncomingCommand(const wb::Array<uint8> &commandData)
     {
         DEBUGLOG("Commands::LIST_LOGS. reference: %d", reference);
 
-        // Cannot list logs while fetching
-        if (mLogFetchInProgress)
+        if (mLogFetchInProgress || mLogListInProgress)
         {
-            // 409: Conflict, already fetching a log
+            // 409: Conflict, listing or fetching is already in progress
             uint8_t errorMsg[] = {Responses::COMMAND_RESULT, reference, Codes::CONFLICT, Status::ERROR};
             asyncPutIndicate(mResponseCharResource, AsyncRequestOptions(NULL, 0, true), errorMsg, sizeof(errorMsg));
             return;
         }
 
+        mLogListInProgress = true;
         mLogListReference = reference;
+        mLogListLastId = 0;
         mLogListDataSent = 0;
 
         // Get logbook entries
-        asyncGet(WB_RES::LOCAL::MEM_LOGBOOK_ENTRIES(), AsyncRequestOptions::ForceAsync);
+        const wb::Result result = asyncGet(WB_RES::LOCAL::MEM_LOGBOOK_ENTRIES(), AsyncRequestOptions::ForceAsync);
+        if (!wb::RETURN_OK(result))
+        {
+            finishLogList(result >= 400 ? result : wb::HTTP_CODE_INTERNAL_SERVER_ERROR);
+        }
         return;
     }
     case Commands::GET_TIME:
@@ -1275,91 +1282,105 @@ void IfchGattClient::onGetResult(wb::RequestId requestId,
     }
     case WB_RES::LOCAL::MEM_LOGBOOK_ENTRIES::LID:
     {
-        if (mLogListReference == 0)
+
+        if (resultCode != wb::HTTP_CODE_CONTINUE && resultCode != wb::HTTP_CODE_OK)
         {
-            return;
-        }
-
-        if (resultCode >= 400)
-        {
-            DEBUGLOG("Error fetching log entries: %d", resultCode);
-
-            uint8_t errorCode[2];
-            errorCode[0] = resultCode & 0xFF;
-            errorCode[1] = (resultCode >> 8) & 0xFF;
-            uint8_t errorMsg[] = {Responses::COMMAND_RESULT, mLogListReference, errorCode[0], errorCode[1]};
-            asyncPutIndicate(mResponseCharResource, AsyncRequestOptions(NULL, 0, true), errorMsg, sizeof(errorMsg));
-
-            mLogListReference = 0;
-            mLogListLastId = 0;
-            mLogListDataSent = 0;
-
+            DEBUGLOG("Unexpected log listing result: %d", resultCode);
+            finishLogList(resultCode >= 400 ? resultCode : wb::HTTP_CODE_INTERNAL_SERVER_ERROR);
             return;
         }
 
         const auto &logEntries = rResultData.convertTo<const WB_RES::LogEntries &>();
-        uint8_t logIdsMsg[146]; // 2 bytes for header + 12 bytes per log entry (uint32 logId + uint64 logSize)
-        size_t writePos = 0;
-
-        logIdsMsg[writePos++] = Responses::DATA;
-        logIdsMsg[writePos++] = mLogListReference;
-
-        for (size_t i = 0; i < logEntries.elements.size(); i++)
+        if (logEntries.elements.size() > 0)
         {
+            mLogListLastId = logEntries.elements[logEntries.elements.size() - 1].id;
+        }
 
-            // If there is no more space to write the next log ID, send the current buffer and start a new one
-            if (writePos + 12 > sizeof(logIdsMsg))
+        if (mLogListReference != 0)
+        {
+            uint8_t logIdsMsg[146]; // 2 bytes for header + 12 bytes per log entry (uint32 logId + uint64 logSize)
+            size_t writePos = 0;
+
+            logIdsMsg[writePos++] = Responses::DATA;
+            logIdsMsg[writePos++] = mLogListReference;
+
+            for (size_t i = 0; i < logEntries.elements.size(); i++)
+            {
+
+                // If there is no more space to write the next log ID, send the current buffer and start a new one
+                if (writePos + 12 > sizeof(logIdsMsg))
+                {
+                    WB_RES::Characteristic logCharValue;
+                    logCharValue.bytes = wb::MakeArray<uint8_t>(logIdsMsg, writePos);
+                    asyncPut(mLogCharResource, AsyncRequestOptions(NULL, 0, true), logCharValue);
+                    mLogListDataSent += 1;
+                    writePos = 2; // Reset write position, keep header for next packet
+                }
+
+                uint32_t logId = logEntries.elements[i].id;
+
+                uint64_t logSize = 0;
+                if (logEntries.elements[i].size.hasValue())
+                {
+                    logSize = logEntries.elements[i].size.getValue();
+                }
+
+                memcpy(&logIdsMsg[writePos], &logId, sizeof(logId));
+                writePos += sizeof(logId);
+
+                memcpy(&logIdsMsg[writePos], &logSize, sizeof(logSize));
+                writePos += sizeof(logSize);
+            }
+
+            if (writePos > 2)
             {
                 WB_RES::Characteristic logCharValue;
                 logCharValue.bytes = wb::MakeArray<uint8_t>(logIdsMsg, writePos);
                 asyncPut(mLogCharResource, AsyncRequestOptions(NULL, 0, true), logCharValue);
                 mLogListDataSent += 1;
-                writePos = 2; // Reset write position, keep header for next packet
             }
-
-            uint32_t logId = logEntries.elements[i].id;
-
-            uint64_t logSize = 0;
-            if (logEntries.elements[i].size.hasValue())
-            {
-                logSize = logEntries.elements[i].size.getValue();
-            }
-
-            memcpy(&logIdsMsg[writePos], &logId, sizeof(logId));
-            writePos += sizeof(logId);
-
-            memcpy(&logIdsMsg[writePos], &logSize, sizeof(logSize));
-            writePos += sizeof(logSize);
-
-            mLogListLastId = logId;
         }
 
-        WB_RES::Characteristic logCharValue;
-        logCharValue.bytes = wb::MakeArray<uint8_t>(logIdsMsg, writePos);
-        asyncPut(mLogCharResource, AsyncRequestOptions(NULL, 0, true), logCharValue);
-        mLogListDataSent += 1;
-
+        // Keep fetching log entries until HTTP_CODE_OK
         if (resultCode == wb::HTTP_CODE_CONTINUE)
         {
-            asyncGet(WB_RES::LOCAL::MEM_LOGBOOK_ENTRIES(), AsyncRequestOptions::ForceAsync, mLogListLastId);
+            const wb::Result result = asyncGet(WB_RES::LOCAL::MEM_LOGBOOK_ENTRIES(), AsyncRequestOptions::ForceAsync, mLogListLastId);
+            if (!wb::RETURN_OK(result))
+            {
+                finishLogList(result >= 400 ? result : wb::HTTP_CODE_INTERNAL_SERVER_ERROR);
+            }
         }
+
         else if (resultCode == wb::HTTP_CODE_OK)
         {
-            // Send OK response with total packets sent
-            uint8_t ackMsg[8];
-            ackMsg[0] = Responses::COMMAND_RESULT;
-            ackMsg[1] = mLogListReference;
-            ackMsg[2] = Codes::OK;
-            ackMsg[3] = Status::SUCCESS;
-            memcpy(&ackMsg[4], &mLogListDataSent, sizeof(mLogListDataSent));
-            asyncPutIndicate(mResponseCharResource, AsyncRequestOptions(NULL, 0, true), ackMsg, sizeof(ackMsg));
+            if (mLogListReference != 0)
+            {
+                // Send an end marker (empty packet)
+                uint8_t logIdsMsg[2]; // 2 bytes for header
+                size_t writePos = 0;
+                logIdsMsg[writePos++] = Responses::DATA;
+                logIdsMsg[writePos++] = mLogListReference;
 
-            mLogListReference = 0;
-            mLogListLastId = 0;
-            mLogListDataSent = 0;
+                WB_RES::Characteristic logCharValue;
+                logCharValue.bytes = wb::MakeArray<uint8_t>(logIdsMsg, writePos);
+                asyncPut(mLogCharResource, AsyncRequestOptions(NULL, 0, true), logCharValue);
+                mLogListDataSent += 1;
+
+                // Send OK response with total packets sent
+                uint8_t ackMsg[8];
+                ackMsg[0] = Responses::COMMAND_RESULT;
+                ackMsg[1] = mLogListReference;
+                ackMsg[2] = Codes::OK;
+                ackMsg[3] = Status::SUCCESS;
+                memcpy(&ackMsg[4], &mLogListDataSent, sizeof(mLogListDataSent));
+                asyncPutIndicate(mResponseCharResource, AsyncRequestOptions(NULL, 0, true), ackMsg, sizeof(ackMsg));
+            }
+
+            finishLogList(resultCode);
         }
         break;
     }
+
     case WB_RES::LOCAL::TIME_DETAILED::LID:
     {
         if (mGetTimeReference == 0)
@@ -1722,9 +1743,9 @@ void IfchGattClient::tryResumePausedLog()
         DEBUGLOG("Cannot resume log - datalogger state is not ready. Current state: %d", mDataLoggerState);
         return;
     }
-    if (mLogFetchInProgress)
+    if (mLogFetchInProgress || mLogListInProgress)
     {
-        DEBUGLOG("Cannot resume log - log fetch is in progress");
+        DEBUGLOG("Cannot resume log - log fetch or listing is in progress");
         return;
     }
     if (mResumeRotationRequestId != wb::ID_INVALID_REQUEST)
@@ -1749,6 +1770,26 @@ void IfchGattClient::tryResumePausedLog()
     mLogPaused = false;
 
     asyncPut(WB_RES::LOCAL::MEM_DATALOGGER_STATE(), AsyncRequestOptions::Empty, WB_RES::DataLoggerStateValues::DATALOGGER_LOGGING);
+}
+
+void IfchGattClient::finishLogList(wb::Result resultCode)
+{
+    if (resultCode >= 400)
+    {
+        DEBUGLOG("Error fetching log entries: %d", resultCode);
+        if (mLogListReference != 0)
+        {
+            uint8_t endMsg[] = {Responses::COMMAND_RESULT, mLogListReference,
+                                static_cast<uint8_t>(resultCode & 0xFF),
+                                static_cast<uint8_t>((resultCode >> 8) & 0xFF)};
+            asyncPutIndicate(mResponseCharResource, AsyncRequestOptions(NULL, 0, true), endMsg, sizeof(endMsg));
+        }
+    }
+
+    mLogListInProgress = false;
+    mLogListReference = 0;
+    mLogListLastId = 0;
+    mLogListDataSent = 0;
 }
 
 void IfchGattClient::onNotify(wb::ResourceId resourceId,
@@ -1781,7 +1822,7 @@ void IfchGattClient::onNotify(wb::ResourceId resourceId,
         if (peerChange.state == peerChange.state.DISCONNECTED)
         {
             // If logging is paused, automatically try resume it when BLE disconnects.
-            // If we are transitioning or fetching, resuming will be postponed until the operation is complete
+            // If we are transitioning, fetching, or listing, resuming will be postponed
             if (mLogPaused)
             {
                 DEBUGLOG("BLE disconnected while paused - resuming log");
@@ -2257,9 +2298,9 @@ void IfchGattClient::onTimer(wb::TimerId timerId)
             tryResumePausedLog();
         }
 
-        if (mDataloggerTransitionPending || mLeadsConnected || mDataLoggerState == WB_RES::DataLoggerStateValues::DATALOGGER_LOGGING || mLogFetchInProgress)
+        if (mDataloggerTransitionPending || mLeadsConnected || mDataLoggerState == WB_RES::DataLoggerStateValues::DATALOGGER_LOGGING || mLogFetchInProgress || mLogListInProgress)
         {
-            DEBUGLOG("transition pending [%d], leads connected [%d], datalogger state [%d], log fetching [%d]. postponing shutdown", mDataloggerTransitionPending, mLeadsConnected, mDataLoggerState, mLogFetchInProgress);
+            DEBUGLOG("transition pending [%d], leads connected [%d], datalogger state [%d], log fetching [%d], log listing [%d]. postponing shutdown", mDataloggerTransitionPending, mLeadsConnected, mDataLoggerState, mLogFetchInProgress, mLogListInProgress);
             mCounter = 0;
             return;
         }

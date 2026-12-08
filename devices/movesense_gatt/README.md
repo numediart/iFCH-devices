@@ -101,6 +101,8 @@ Related notices are included in:
 
 ### Fixes
 
+- Log listing handles pagination in the custom firmware, avoiding the standard
+  GSP limitation when the logbook contains more than one page.
 - The `UNSUBSCRIBE` command correctly returns a success response.
 - Some commands have safeguards that return an error code instead of silently
   crashing the device when used incorrectly.
