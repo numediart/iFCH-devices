@@ -105,6 +105,7 @@ class SettingsView(ifch_ui.SettingsView):
     """Application settings page for output directory and advanced actions."""
 
     logs_button: QPushButton
+    firmware_button: QPushButton
 
     def __init__(self, *, on_output_dir_selected=None):
         super().__init__(
@@ -137,6 +138,12 @@ class SettingsView(ifch_ui.SettingsView):
         )
         self.logs_button = button
         self.main_layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        self.main_layout.addSpacing(BUTTON_SPACING)
+        self.firmware_button = WidgetFactory.create_button("Update firmware", ORANGE_BUTTON)
+        self.firmware_button.setEnabled(False)
+        self.firmware_button.setToolTip("Available when the iFCH device is connected and idle.")
+        self.main_layout.addWidget(self.firmware_button, alignment=Qt.AlignmentFlag.AlignCenter)
 
         self.main_layout.addSpacing(BUTTON_SPACING)
         self.device_info_label = WidgetFactory.create_status_label("Device ID:", selectable=True)

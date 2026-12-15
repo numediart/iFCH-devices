@@ -81,6 +81,8 @@ class FrameProtocol(asyncio.Protocol):
         self,
         loop: asyncio.AbstractEventLoop,
         stream_callback: typing.Callable[[bytes], None] | None = None,
+        *,
+        probing: bool = False,
     ):
         """Initialize transport state and parser buffers for one serial session."""
         self._transport = None
@@ -96,6 +98,7 @@ class FrameProtocol(asyncio.Protocol):
         self._current_waiter: asyncio.Task | None = None
 
         self._stream_callback = stream_callback
+        self._probing = probing
 
     @property
     def is_connected(self) -> bool:
@@ -222,7 +225,11 @@ class FrameProtocol(asyncio.Protocol):
                     if char == "\n" or len(self._other_rx) > 512:
                         while len(self._other_rx) and self._other_rx[-1] == "\n":
                             self._other_rx.pop(-1)
-                        logging.warning("ESP RX: %s", "".join(self._other_rx))
+                        logging.log(
+                            logging.DEBUG if self._probing else logging.WARNING,
+                            "ESP RX: %s",
+                            "".join(self._other_rx),
+                        )
                         self._other_rx = []
                 except UnicodeDecodeError:
                     pass
@@ -334,7 +341,11 @@ class FrameProtocol(asyncio.Protocol):
                     )
 
         except TimeoutError:
-            logging.warning("Timeout waiting for command: %s", wanted.name)
+            logging.log(
+                logging.DEBUG if self._probing else logging.WARNING,
+                "Timeout waiting for command: %s",
+                wanted.name,
+            )
             return None
         except asyncio.CancelledError:
             logging.debug("wait_for_cmd(%s) cancelled", wanted.name)
@@ -470,14 +481,19 @@ class FrameProtocol(asyncio.Protocol):
 
     @staticmethod
     async def _probe(port: str, probe_timeout: float) -> tuple[str, bytes] | None:
-        proto = await FrameProtocol.open_connection(port)
+        proto = await FrameProtocol.open_connection(port, probing=True)
         if proto is None:
             return None
-        proto.send_frame(Commands.CMD_VERSION)
-
-        logging.debug("Probing %s", port)
-        payload = await proto.wait_for_cmd(Commands.CMD_VERSION, timeout=probe_timeout)
-        proto.close()
+        try:
+            proto.send_frame(Commands.CMD_VERSION)
+            logging.debug("Probing %s", port)
+            payload = await proto.wait_for_cmd(Commands.CMD_VERSION, timeout=probe_timeout)
+        finally:
+            if proto._transport:
+                # A probe has no pending writes worth preserving on timeout.
+                if not proto._transport.is_closing():
+                    proto._transport.abort()
+                await proto.disconnected.wait()
         if payload is None:
             return None
         return port, payload
@@ -501,22 +517,28 @@ class FrameProtocol(asyncio.Protocol):
         port: str,
         baud: int = BAUD,
         stream_callback: typing.Callable[[bytes], None] | None = None,
+        *,
+        probing: bool = False,
     ) -> typing.Optional["FrameProtocol"]:
         """Open and initialize a serial connection."""
         loop = asyncio.get_running_loop()
         try:
-            _, protocol = await serial_asyncio.create_serial_connection(
+            transport, protocol = await serial_asyncio.create_serial_connection(
                 loop,
-                lambda: FrameProtocol(loop, stream_callback=stream_callback),
+                lambda: FrameProtocol(loop, stream_callback=stream_callback, probing=probing),
                 port,
                 baudrate=baud,
                 timeout=FrameProtocol.SERIAL_TIMEOUT_S,
             )
 
             protocol = typing.cast(FrameProtocol, protocol)
-            await protocol.connected.wait()
+            try:
+                await protocol.connected.wait()
+            except asyncio.CancelledError:
+                transport.close()
+                raise
         except serial.SerialException as e:
-            logging.warning(f"Failed to open serial port {port}: {e}")
+            logging.debug(f"Failed to open serial port {port}: {e}")
             return None
 
         return protocol
@@ -1370,10 +1392,16 @@ class ESPLogger:
         tasks = [asyncio.create_task(FrameProtocol._probe(p, probe_timeout)) for p in ports]
         found = []
 
-        for fut in asyncio.as_completed(tasks):
-            result = await fut
-            if result:
-                port, payload = result
-                found.append((port, payload.decode(errors="ignore")))
+        try:
+            for fut in asyncio.as_completed(tasks):
+                result = await fut
+                if result:
+                    port, payload = result
+                    found.append((port, payload.decode(errors="ignore")))
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
         return found

@@ -14,6 +14,9 @@ import zipfile
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import esptool
+from esp_pylib.logger import EspLog
+from esptool.logger import TemplateLogger, log
 from ifch_drivers.esp_logger import ESPLogger
 from ifch_drivers.formats.esp_record import ESPRecordConverter
 
@@ -25,6 +28,54 @@ if TYPE_CHECKING:
 
 METADATA_FILENAME = "metadata.json"
 ESP_LOG_FILENAME = "esp_log.txt"
+
+
+class FirmwareLogger(TemplateLogger):
+    """Route esptool output through the application logger, including in GUI builds."""
+
+    def print(self, *args, **kwargs):
+        logging.info("esptool: %s", " ".join(map(str, args)))
+
+    def note(self, message):
+        logging.info("esptool: %s", message)
+
+    def warning(self, message):
+        logging.warning("esptool: %s", message)
+
+    def error(self, message):
+        logging.error("esptool: %s", message)
+
+    def stage(self, finish=False):
+        pass
+
+    def progress_bar(self, cur_iter, total_iters, prefix="", suffix="", bar_length=30):
+        pass
+
+    def set_verbosity(self, verbosity):
+        pass
+
+
+def flash_firmware(port: str, filename: str):
+    """Run esptool synchronously; called only from the firmware worker thread."""
+    previous_logger = EspLog.instance
+    log.set_logger(FirmwareLogger())
+    try:
+        esptool.cli(
+            args=[
+                "--chip",
+                "esp32s3",
+                "--port",
+                port,
+                "--connect-attempts",
+                "7",
+                "write-flash",
+                "0x10000",
+                filename,
+            ],
+            standalone_mode=False,
+        )
+    finally:
+        EspLog.instance = previous_logger
 
 
 async def retry(func, retries=3, delay=0.2, *args, **kwargs):
@@ -48,7 +99,10 @@ class Backend:
     def __init__(self, ui: "MainWindow"):
         self.ui = ui
         self.device: ESPLogger | None = None
+        self.device_port: str | None = None
         self.available_devices: list[str] = []
+        self.firmware_update_pending = False
+        self._command_active = False
 
         # Actor machinery
         self._cmd_q: asyncio.Queue[Any] = asyncio.Queue()
@@ -148,6 +202,82 @@ class Backend:
     async def select_manual_log(self, log_id: str):
         await self.queue_command(CmdSelectManualLog(log_id))
 
+    def resume_sensor_scan(self):
+        if (
+            self.device
+            and self.device.disconnected is not None
+            and not self.device.disconnected.is_set()
+            and self.ui.current_state == UIState.SCANNING
+            and not self.firmware_update_pending
+            and not self._command_active
+            and self._cmd_q.empty()
+        ):
+            self._cmd_q.put_nowait(CmdBLEScan())
+
+    def firmware_update_available(self) -> bool:
+        disconnected = self.device.disconnected if self.device else None
+        return bool(
+            self.device
+            and self.device_port
+            and disconnected is not None
+            and not disconnected.is_set()
+            and not self.ending_record
+            and not self.firmware_update_pending
+            and not self.ui._shutdown_attempts
+            and self.ui.current_state in (UIState.SCANNING, UIState.DEVICE_SELECTION)
+            and (
+                self.ui.current_state != UIState.DEVICE_SELECTION
+                or self.ui.device_selection_view.refresh_button.isEnabled()
+            )
+        )
+
+    def reserve_firmware_update(self) -> bool:
+        if not self.firmware_update_available():
+            return False
+        self.firmware_update_pending = True
+        self.clear_timers()
+        self.ui.update_firmware_button()
+        return True
+
+    def cancel_firmware_update(self, *, resume_scan: bool = True):
+        self.firmware_update_pending = False
+        if not resume_scan:
+            self.clear_timers()
+        elif (
+            self.device
+            and self.device.disconnected is not None
+            and not self.device.disconnected.is_set()
+            and self.ui.current_state == UIState.SCANNING
+            and not self._command_active
+            and self._cmd_q.empty()
+            and self.available_devices
+        ):
+            self.ui.show_device_selection()
+        else:
+            self.resume_sensor_scan()
+        self.ui.update_firmware_button()
+
+    def start_firmware_update(self, filename: str) -> bool:
+        disconnected = self.device.disconnected if self.device else None
+        if (
+            not self.firmware_update_pending
+            or not self.device
+            or not self.device_port
+            or disconnected is None
+            or disconnected.is_set()
+            or self.ending_record
+            or self.ui.current_state not in (UIState.SCANNING, UIState.DEVICE_SELECTION)
+            or (
+                self.ui.current_state == UIState.DEVICE_SELECTION
+                and not self.ui.device_selection_view.refresh_button.isEnabled()
+            )
+        ):
+            self.cancel_firmware_update(resume_scan=False)
+            return False
+        self.clear_timers()
+        self._cmd_q.put_nowait(CmdFlashFirmware(self.device, self.device_port, filename))
+        return True
+
     # ---- Actor internals ------------------------------------------------
 
     async def _actor_loop(self):
@@ -158,9 +288,11 @@ class Backend:
         while True:
             cmd = await self._cmd_q.get()
             logging.debug("Processing actor command: %s", cmd)
+            self._command_active = True
+            self.ui.update_firmware_button()
             try:
                 # If USB is connected, cancel current task on disconnect
-                if self.device:
+                if self.device and not isinstance(cmd, CmdFlashFirmware):
                     cmd_task = asyncio.create_task(cmd.handle(self))
                     disconnect_task = asyncio.create_task(self.device.disconnected.wait())
 
@@ -196,16 +328,21 @@ class Backend:
                 logging.exception(e)
                 # Try to keep running, but ensure replies are resolved
                 await self.show_error("Internal error", f"Exception in {str(cmd)}: {str(e)}")
+            finally:
+                self._command_active = False
+                self.ui.update_firmware_button()
 
     async def start_device(self, port: str) -> bool:
         """Open serial, start notification processing, start disconnect watcher."""
         self.device = ESPLogger(port, stream_callback=self.stream_callback)
+        self.device_port = port
         self.ecg_data = collections.deque(maxlen=self.PLOT_SAMPLES)
         connected = await self.device.start()
 
         if not connected:
             logging.warning("Failed to start device on %s", port)
             self.device = None
+            self.device_port = None
             # Retry probing later
             self.schedule_after(0, CmdProbeUSB())
             return False
@@ -239,8 +376,9 @@ class Backend:
     async def disconnect(self):
         """Disconnect from the device and reset state."""
 
+        firmware_cancelled = self.firmware_update_pending
         self.clear_commands()
-        await self.queue_command(CmdOnDisconnected())
+        await self.queue_command(CmdOnDisconnected(firmware_cancelled=firmware_cancelled))
 
     async def queue_command(self, cmd: Any):
         """Enqueue a command to be processed by the actor."""
@@ -262,6 +400,9 @@ class Backend:
             cmd = self._cmd_q.get_nowait()
             if preserve_disconnects and isinstance(cmd, CmdOnDisconnected):
                 disconnects.append(cmd)
+            elif isinstance(cmd, CmdFlashFirmware):
+                logging.warning("Queued firmware update cancelled")
+                self.firmware_update_pending = False
 
         for cmd in disconnects:
             self._cmd_q.put_nowait(cmd)
@@ -280,6 +421,7 @@ class Backend:
         self.clear_commands()
 
         self.device = None
+        self.device_port = None
         self.time_origin = None
         self.ui.settings_view.device_info_label.clear()
         self.ui.settings_view.device_info_label.hide()
@@ -318,6 +460,8 @@ class Backend:
         self.ui.set_state(UIState.ERROR)
 
         await self.clear_devices()
+        self.firmware_update_pending = False
+        self.ui.update_firmware_button()
 
         # If not ending record, clear state
         if not self.ending_record:
@@ -325,6 +469,65 @@ class Backend:
 
 
 # Internal command types
+
+
+@dataclass
+class CmdFlashFirmware:
+    """Hand the selected logger port to esptool and resume discovery afterwards."""
+
+    device: ESPLogger
+    port: str
+    filename: str
+
+    async def handle(self, back: Backend):
+        disconnected = self.device.disconnected
+        if (
+            not back.firmware_update_pending
+            or back.device is not self.device
+            or back.device_port != self.port
+            or disconnected is None
+            or disconnected.is_set()
+            or back.ending_record
+        ):
+            back.cancel_firmware_update(resume_scan=False)
+            back.ui.show_firmware_result("The device is no longer available for an update.")
+            return
+
+        back.ui.show_main_view()
+        back.ui.settings_button.setEnabled(False)
+        back.ui.update_info_status(
+            "Updating firmware", "Please wait. Do not disconnect the device or close the app."
+        )
+        back.ui.set_state(UIState.INFO)
+        error = None
+        busy = False
+        try:
+            status = await retry(self.device.get_status)
+            if status is None:
+                raise RuntimeError("Could not check the device's recording state.")
+            if status["logging"] or status["streaming"] or status["connected"]:
+                busy = True
+                raise RuntimeError("The device is busy. Stop recording and streaming first.")
+            if back._disconnect_watch:
+                back._disconnect_watch.cancel()
+                back._disconnect_watch = None
+            await self.device.stop()
+            await asyncio.wait_for(disconnected.wait(), timeout=2.0)
+            await back.clear_devices()
+            await asyncio.to_thread(flash_firmware, self.port, self.filename)
+        except Exception as exc:
+            logging.exception("Firmware update failed")
+            error = str(exc) or type(exc).__name__
+        finally:
+            if back.device and not busy:
+                await back.clear_devices()
+            back.firmware_update_pending = False
+            back.ui.settings_button.setEnabled(True)
+            if busy:
+                back.ui.update_error_status("Firmware update cancelled", error)
+                back.ui.set_state(UIState.ERROR)
+            else:
+                back.ui.show_firmware_result(error)
 
 
 @dataclass
@@ -471,13 +674,22 @@ class CmdLogging:
 class CmdOnDisconnected:
     """Handle logger disconnection and transition UI/probing state."""
 
+    firmware_cancelled: bool = False
+
     async def handle(self, back: Backend):
         """Serial disconnected; stop device and schedule next probe."""
 
+        firmware_cancelled = self.firmware_cancelled or back.firmware_update_pending
         if back.device:
             back.previous_device = back.device.device_info
 
         await back.clear_devices()
+        if firmware_cancelled:
+            back.firmware_update_pending = False
+            if not back.ending_record:
+                await back.clear_state()
+            back.ui.show_firmware_result("The device disconnected before the update could start.")
+            return
 
         if not back.ending_record:
             # If not ending record, clear state
@@ -498,8 +710,12 @@ class CmdBLEScan:
     SCAN_DELAY_S = 1.0  # Delay before next scan if no devices found
 
     async def handle(self, back: Backend):
+        if back.ui.current_state == UIState.ERROR:
+            return
         if not back.device:
             raise RuntimeError("CmdBLEScan called without USB device")
+        if back.firmware_update_pending and back.ui.current_state == UIState.INFO:
+            return
 
         back.ui.set_state(UIState.SCANNING)
         back.ui.update_info_status(
@@ -512,11 +728,12 @@ class CmdBLEScan:
         if devices is None:
             raise RuntimeError("BLE scan failed")
 
+        back.available_devices = devices
+        if back.ui.current_state != UIState.SCANNING:
+            return
         if not devices:
-            back.available_devices = []
             back.schedule_after(self.SCAN_DELAY_S, CmdBLEScan())
         else:
-            back.available_devices = devices
             back.ui.show_device_selection()
 
 

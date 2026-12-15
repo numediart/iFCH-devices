@@ -17,9 +17,11 @@ from ifch_ui import (
     InfoView,
     RecordFormView,
     WarningView,
+    WidgetFactory,
     run_async_app,
 )
 from PySide6.QtCore import QSettings, QTimer, Slot
+from PySide6.QtWidgets import QFileDialog, QMessageBox
 
 from src import __version__
 from src.backend import Backend
@@ -70,6 +72,7 @@ class MainWindow(AsyncStateMainWindow):
         self.download_view = DownloadView()
         self.connection_lost_view = ConnectionLostView()
         self.log_selection_view = LogSelectionView()
+        self._firmware_success = False
 
         # Add views to stack
         self._register_state(UIState.ERROR, self.error_view)
@@ -99,12 +102,13 @@ class MainWindow(AsyncStateMainWindow):
         self.warning_view.cancel_button.clicked.connect(self.handle_error_ok)
         self.warning_view.ok_button.clicked.connect(self.handle_warning_ok)
 
-        self.success_view.ok_button.clicked.connect(self.close)
+        self.success_view.ok_button.clicked.connect(self.handle_success_ok)
 
         if not ALLOW_SENSOR_CONFIG:
             self.settings_view.set_sensor_selection_enabled(False)
             self.settings_view.sensor_lock_message.setText("Cannot be modified in this program.")
         self.settings_view.logs_button.clicked.connect(self.handle_browse_logs)
+        self.settings_view.firmware_button.clicked.connect(self.handle_update_firmware)
         self.log_selection_view.cancel_button.clicked.connect(self.handle_cancel_manual)
         self.log_selection_view.download_button.clicked.connect(self.handle_select_log)
 
@@ -151,16 +155,79 @@ class MainWindow(AsyncStateMainWindow):
         """Refresh the manual-download action before opening settings."""
         self.update_log_button()
 
+    def set_state(self, new_state):
+        super().set_state(new_state)
+        if hasattr(self, "backend"):
+            self.update_firmware_button()
+
+    def update_firmware_button(self):
+        self.update_log_button()
+
+    @Slot()
+    def handle_update_firmware(self):
+        if not self.backend.reserve_firmware_update():
+            return
+        dialog = WidgetFactory.create_message_box(
+            "Update firmware",
+            "Update iFCH firmware?\n\n"
+            "You will be prompted to select a firmware image file (.bin) to upload.\n"
+            "Do not disconnect the device or close the application during the update.",
+            parent=self,
+            confirm_text="Continue",
+        )
+        if dialog.exec() != QMessageBox.StandardButton.Ignore:
+            if self.backend.firmware_update_pending:
+                self.backend.cancel_firmware_update()
+            return
+        if not self.backend.firmware_update_pending:
+            return
+
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "Select application firmware", "", "Firmware images (*.bin)"
+        )
+        if not filename:
+            if self.backend.firmware_update_pending:
+                self.backend.cancel_firmware_update()
+            return
+        if not self.backend.firmware_update_pending:
+            return
+
+        if not self.backend.start_firmware_update(filename):
+            self.show_firmware_result("The device is no longer available for an update.")
+            return
+
+        self.show_main_view()
+        self.update_info_status("Updating firmware", "Waiting for device to be ready")
+        self.set_state(UIState.INFO)
+
+    def show_firmware_result(self, error: str | None):
+        self.show_main_view()
+        if error:
+            self._firmware_success = False
+            self.update_error_status(
+                "Firmware update failed", f"{error}\n\nReconnect the device and retry."
+            )
+            self.set_state(UIState.ERROR)
+        else:
+            self._firmware_success = True
+            self.update_success_status("Firmware updated", "Firmware updated successfully.")
+            self.success_view.ok_button.setText("Continue")
+            self.set_state(UIState.SUCCESS)
+
+    @Slot()
+    def handle_success_ok(self):
+        if self._firmware_success:
+            self._firmware_success = False
+            self.success_view.ok_button.setText("Close")
+            self.handle_error_ok()
+        else:
+            self.close()
+
     def update_log_button(self):
         """Enable the advanced action only in known idle device states."""
-        backend = self.backend
-        idle_view = (
-            self.current_state == UIState.DEVICE_SELECTION
-            and self.device_selection_view.refresh_button.isEnabled()
-        ) or self.current_state == UIState.SCANNING
-        self.settings_view.logs_button.setEnabled(
-            bool(backend.device and not backend.ending_record and idle_view)
-        )
+        enabled = self.backend.firmware_update_available()
+        self.settings_view.logs_button.setEnabled(enabled)
+        self.settings_view.firmware_button.setEnabled(enabled)
 
     @Slot()
     def handle_browse_logs(self):
@@ -298,6 +365,12 @@ class MainWindow(AsyncStateMainWindow):
 
     def shutdown_state(self):
         return UIState.INFO
+
+    def closeEvent(self, event):
+        if hasattr(self, "backend") and self.backend.firmware_update_pending:
+            event.ignore()
+            return
+        super().closeEvent(event)
 
 
 # ----------------------------------------------------------------------
