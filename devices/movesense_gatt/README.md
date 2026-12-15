@@ -31,6 +31,10 @@ See [GATT_PROTOCOL.md](GATT_PROTOCOL.md) for the detailed protocol specification
 
 Use repository `Makefile` targets for repeatable build/flash operations.
 Run `make` for more info.
+`make dist` also creates a versioned DFU package in the build directory, for
+example `build_SS2_NAND_Release/iFCH-19-232_FLASH_wb.zip` for app version 1.9,
+Movesense library 2.3.2, and the NAND device variant. The original
+`Movesense_dfu.zip` is preserved.
 
 ## Flash
 

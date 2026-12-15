@@ -4,6 +4,12 @@ APPS := ecg_viewer esp_logger movesense_logger multi_movesense
 DIST_DIR := dist
 BUILD_DIR := build
 
+app_version = $(shell sed -n 's/^__version__ = "\([^"]*\)"/\1/p' $(1)/src/__init__.py)
+ECG_VIEWER_VERSION := $(call app_version,ecg_viewer)
+ESP_LOGGER_VERSION := $(call app_version,esp_logger)
+MOVESENSE_LOGGER_VERSION := $(call app_version,movesense_logger)
+MULTI_MOVESENSE_VERSION := $(call app_version,multi_movesense)
+
 # Detect OS for cross-platform compatibility
 ifeq ($(OS),Windows_NT)
     DETECTED_OS := Windows
@@ -13,8 +19,8 @@ ifeq ($(OS),Windows_NT)
     COPY := cmd /C copy /Y
     NPROC := $(NUMBER_OF_PROCESSORS)
     DATA_SEP := ;
-    # $(1)=app dir, $(2)=exe name: remove previously built exe (app dist and central dist)
-    REMOVE_EXE = @if exist $(1)\dist\$(2).exe del /F /Q $(1)\dist\$(2).exe & if exist $(DIST_DIR)\$(2).exe del /F /Q $(DIST_DIR)\$(2).exe
+    # $(1)=app dir, $(2)=exe name: remove old versioned executables (app and central dist)
+    REMOVE_EXE = @if exist $(1)\dist\$(2)*.exe del /F /Q $(1)\dist\$(2)*.exe & if exist $(DIST_DIR)\$(2)*.exe del /F /Q $(DIST_DIR)\$(2)*.exe
 else
     DETECTED_OS := $(shell uname -s)
     DATA_SEP := :
@@ -23,6 +29,8 @@ else
     MKDIR := mkdir -p
     COPY := cp
     NPROC := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)
+    # $(1)=app dir, $(2)=exe name: remove old versioned executables (app and central dist)
+    REMOVE_EXE = @rm -f $(1)/dist/$(2) $(1)/dist/$(2)_v* $(DIST_DIR)/$(2) $(DIST_DIR)/$(2)_v*
 endif
 
 # Bundle the shared logo; main_window.py resolves it as <bundle root>/assets
@@ -38,25 +46,29 @@ all: $(APPS)
 ecg_viewer:
 	@echo "Building iFCH ECG Viewer..."
 	$(call REMOVE_EXE,ecg_viewer,iFCH_H5_ECG_Viewer)
-	cd ecg_viewer && uv run pyinstaller --onefile --windowed $(ADD_DATA) --name iFCH_H5_ECG_Viewer main.py
+	@test -n "$(ECG_VIEWER_VERSION)" || { echo "Version not found in ecg_viewer/src/__init__.py"; exit 1; }
+	cd ecg_viewer && uv run pyinstaller --onefile --windowed $(ADD_DATA) --name iFCH_H5_ECG_Viewer_v$(ECG_VIEWER_VERSION) main.py
 	@echo "✓ iFCH ECG Viewer built"
 
 esp_logger:
 	@echo "Building iFCH ESP Logger..."
 	$(call REMOVE_EXE,esp_logger,iFCH_ESP_Logger_Control)
-	cd esp_logger && uv run pyinstaller --onefile --windowed $(ADD_DATA) --name iFCH_ESP_Logger_Control main.py
+	@test -n "$(ESP_LOGGER_VERSION)" || { echo "Version not found in esp_logger/src/__init__.py"; exit 1; }
+	cd esp_logger && uv run pyinstaller --onefile --windowed --collect-all esptool $(ADD_DATA) --name iFCH_ESP_Logger_Control_v$(ESP_LOGGER_VERSION) main.py
 	@echo "✓ iFCH ESP Logger built"
 
 movesense_logger:
 	@echo "Building iFCH Movesense Logger..."
 	$(call REMOVE_EXE,movesense_logger,iFCH_Movesense_Logger)
-	cd movesense_logger && uv run pyinstaller --onefile --windowed $(ADD_DATA) --name iFCH_Movesense_Logger main.py
+	@test -n "$(MOVESENSE_LOGGER_VERSION)" || { echo "Version not found in movesense_logger/src/__init__.py"; exit 1; }
+	cd movesense_logger && uv run pyinstaller --onefile --windowed $(ADD_DATA) --name iFCH_Movesense_Logger_v$(MOVESENSE_LOGGER_VERSION) main.py
 	@echo "✓ iFCH Movesense Logger built"
 
 multi_movesense:
 	@echo "Building iFCH Multi Movesense..."
 	$(call REMOVE_EXE,multi_movesense,iFCH_Multi_Movesense_Streamer)
-	cd multi_movesense && uv run pyinstaller --onefile --windowed $(ADD_DATA) --name iFCH_Multi_Movesense_Streamer main.py
+	@test -n "$(MULTI_MOVESENSE_VERSION)" || { echo "Version not found in multi_movesense/src/__init__.py"; exit 1; }
+	cd multi_movesense && uv run pyinstaller --onefile --windowed $(ADD_DATA) --name iFCH_Multi_Movesense_Streamer_v$(MULTI_MOVESENSE_VERSION) main.py
 	@echo "✓ iFCH Multi Movesense built"
 
 # Collect all built binaries to a central dist folder
@@ -124,7 +136,7 @@ help:
 	@echo "  make esp_logger       - Build ESP Logger only"
 	@echo "  make movesense_logger - Build Movesense Logger only"
 	@echo "  make multi_movesense  - Build Multi Movesense only"
-	@echo "  make dist             - Build all and collect to dist/ folder"
+	@echo "  make dist             - Build all and collect versioned binaries to dist/ folder"
 	@echo "  make clean            - Remove build artifacts from each app"
 	@echo "  make clean-all        - Remove all build artifacts and dist folder"
 	@echo "  make help             - Show this help message"

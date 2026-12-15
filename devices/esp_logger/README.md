@@ -67,6 +67,18 @@ source ./env.sh
 idf.py build flash
 ```
 
+To build the application image for the desktop firmware updater without
+flashing a device, run:
+
+```shell
+make firmware
+```
+
+The target creates a versioned copy such as `build/iFCH_logger_v1.2.bin`.
+Select that image in the updater. The original `build/iFCH_logger.bin` is
+preserved, and both files contain only the application (not the bootloader or
+partition table).
+
 ## Serial protocol
 
 See [SERIAL_PROTOCOL.md](SERIAL_PROTOCOL.md) for the detailed protocol specification.
