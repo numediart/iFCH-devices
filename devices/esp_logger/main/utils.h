@@ -64,6 +64,9 @@ void logError(const char *tag, const char *fmt, ...);
 // Log a message to the logfile and console
 void logInfo(const char *tag, const char *fmt, ...);
 
+// Queue a BLE response without reading the RTC in the caller.
+void logBleNotif(const uint8_t type, const uint8_t reference, const uint8_t code, const uint8_t status);
+
 // Log a warning to the logfile and console
 void logWarning(const char *tag, const char *fmt, ...);
 

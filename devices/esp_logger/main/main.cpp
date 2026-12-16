@@ -1011,7 +1011,7 @@ void loop()
         if (len > 3)
         {
             logError("loop", "Unhandled response notification: Type %d, Reference %d, Status %d, Code 0x%02x, Data %d bytes",
-                     queueNotif[1], queueNotif[2], queueNotif[3], queueNotif[4], len - 4);
+                     queueNotif[1], queueNotif[2], queueNotif[4], queueNotif[3], len - 4);
         }
         else
         {

@@ -162,6 +162,7 @@ typedef struct
     char tag[64];
     char message[LOG_BUFFER_SIZE];
     bool is_shutdown_cmd;
+    bool defer_timestamp;
 } log_entry_t;
 
 static QueueHandle_t blink_queue = nullptr;
@@ -188,6 +189,15 @@ static void log_task(void *params)
             {
                 ESP_LOGI("log_task", "Shutdown command received");
                 break;
+            }
+
+            if (log_entry.defer_timestamp)
+            {
+                uint32_t logTime = getUNIXTime();
+                std::string stag = std::string(log_entry.type) + ":" + std::to_string(logTime) + ":" + std::string(log_entry.tag);
+
+                strncpy(log_entry.tag, stag.c_str(), sizeof(log_entry.tag) - 1);
+                log_entry.tag[sizeof(log_entry.tag) - 1] = '\0';
             }
 
             // Write to SD card if file is open
@@ -317,7 +327,8 @@ void shutdownLogTask(uint32_t timeout_ms)
         .type = "",
         .tag = "",
         .message = "",
-        .is_shutdown_cmd = true};
+        .is_shutdown_cmd = true,
+        .defer_timestamp = false};
     xQueueSend(log_queue, &shutdown_cmd, 0);
 
     // Wait for task completion notification
@@ -632,6 +643,32 @@ void setupBoard()
     i2c_handle = setupI2C();
 }
 
+void logBleNotif(const uint8_t type, const uint8_t reference, const uint8_t code, const uint8_t status)
+{
+    log_entry_t log_entry = {};
+    log_entry.is_shutdown_cmd = false;
+    log_entry.defer_timestamp = true;
+
+    // Copy type, tag and message safely
+    log_entry.type[0] = 'B';
+    log_entry.type[1] = '\0';
+
+    const char *tag = "NOTIFY_RX";
+    strncpy(log_entry.tag, tag, sizeof(log_entry.tag) - 1);
+    log_entry.tag[sizeof(log_entry.tag) - 1] = '\0';
+
+    snprintf(log_entry.message, sizeof(log_entry.message),
+             "Message: type=%u reference=%u code=0x%02x status=%u",
+             type, reference, code, status);
+    log_entry.message[sizeof(log_entry.message) - 1] = '\0';
+
+    BaseType_t result = xQueueSend(log_queue, &log_entry, 0);
+    if (result != pdPASS)
+    {
+        ESP_LOGW("logBleNotif", "Log queue is full, entry discarded");
+    }
+}
+
 void logMessage(const char *type, const char *tag, const char *message)
 {
     if (log_queue != nullptr)
@@ -642,6 +679,7 @@ void logMessage(const char *type, const char *tag, const char *message)
 
         log_entry_t log_entry = {};
         log_entry.is_shutdown_cmd = false;
+        log_entry.defer_timestamp = false;
 
         // Copy type, tag and message safely
         strncpy(log_entry.type, type, sizeof(log_entry.type) - 1);

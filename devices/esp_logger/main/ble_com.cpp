@@ -388,7 +388,7 @@ Response waitForMovesenseResponse(uint8_t reference, uint8_t *response_data = NU
                 Status status = static_cast<Status>(responseNotif[4]);
                 Codes code = static_cast<Codes>(responseNotif[3]);
                 ESP_LOGI("waitForMovesenseResponse", "Command response received: Type %d, Reference %d, Status %d, Code 0x%02x",
-                         responseNotif[1], responseNotif[2], code, status);
+                         responseNotif[1], responseNotif[2], status, code);
 
                 // The response contains data
                 if (len > 4)
@@ -556,6 +556,10 @@ static int gap_event_callback(struct ble_gap_event *event, void *arg)
         {
             ESP_LOGD("BLE_GAP_EVENT_NOTIFY_RX", "Received response notification");
             BaseType_t result = xQueueSendToBack(responseQueue, rxNotify, 0);
+            if (len >= 4)
+            {
+                logBleNotif(rxNotify[1], rxNotify[2], rxNotify[3], rxNotify[4]);
+            }
             if (result == pdFALSE)
             {
                 logError("BLE_GAP_EVENT_NOTIFY_RX", "Queue send failed for responseQueue, data lost (queue full?)");
@@ -1562,6 +1566,7 @@ Response _movFetchLog(FILE *f, uint32_t logId)
 
                 // We will now wait for the next part of the log
                 // Reset the deadline for the next part
+                current_tick = xTaskGetTickCount();
                 deadline = current_tick + pdMS_TO_TICKS(BLE_TIMEOUT);
             }
 
