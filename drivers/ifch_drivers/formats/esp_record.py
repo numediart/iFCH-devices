@@ -124,7 +124,12 @@ class ESPRecordConverter:
         if self.record is None:
             raise RuntimeError("Record is None, cannot append chunk")
 
-        self._patch_timestamps(chunk)
+        patched = self._patch_timestamps(chunk)
+
+        # Unpatched chunks are to be discarded
+        if not patched:
+            logging.debug("Discarding chunk %s due to missing time correction", source)
+            return
 
         for sensor, sensor_dict in chunk.items():
             # First check that the timestamps are present and aligned with the other columns
@@ -157,48 +162,63 @@ class ESPRecordConverter:
             first_missing = None
             first_conflict = None
 
-            for index in range(overlap_index):
-                timestamp = timestamps[index]
-                while (
-                    existing_index < len(existing["timestamps"])
-                    and existing["timestamps"][existing_index] < timestamp
-                ):
-                    existing_index += 1
+            if overlap_index > 0 and existing_index < len(existing["timestamps"]):
+                for index in range(overlap_index):
+                    timestamp = timestamps[index]
+                    while (
+                        existing_index < len(existing["timestamps"])
+                        and existing["timestamps"][existing_index] < timestamp
+                    ):
+                        existing_index += 1
 
-                if (
-                    existing_index == len(existing["timestamps"])
-                    or existing["timestamps"][existing_index] != timestamp
-                ):
-                    missing_count += 1
-                    if first_missing is None:
-                        first_missing = timestamp
-                elif any(
-                    existing[column][existing_index] != values[index]
-                    for column, values in sensor_dict.items()
-                    if column != "timestamps"
-                ):
-                    conflict_count += 1
-                    if first_conflict is None:
-                        first_conflict = timestamp
+                    if (
+                        existing_index == len(existing["timestamps"])
+                        or existing["timestamps"][existing_index] != timestamp
+                    ):
+                        missing_count += 1
+                        if first_missing is None:
+                            first_missing = timestamp
+                    elif any(
+                        existing[column][existing_index] != values[index]
+                        for column, values in sensor_dict.items()
+                        if column != "timestamps"
+                    ):
+                        conflict_count += 1
+                        if first_conflict is None:
+                            first_conflict = timestamp
 
-            if missing_count:
-                logging.warning(
-                    "%s: %s unmatched overlapping timestamps for sensor %s discarded, first: %s",
+                if missing_count:
+                    logging.error(
+                        "%s: %s unmatched overlapping timestamps for sensor %s discarded, first: %s",
+                        source,
+                        missing_count,
+                        sensor,
+                        first_missing,
+                    )
+
+                if conflict_count:
+                    logging.error(
+                        "%s: %s conflicting overlapping values for sensor %s, "
+                        "keeping existing data, first timestamp: %s",
+                        source,
+                        conflict_count,
+                        sensor,
+                        first_conflict,
+                    )
+
+            elif overlap_index == 0 and existing_index == len(existing["timestamps"]):
+                logging.debug(
+                    "Sensor %s: No overlapping timestamps for sensor %s, appending all data",
                     source,
-                    missing_count,
                     sensor,
-                    first_missing,
                 )
-            if conflict_count:
+
+            else:
                 logging.error(
-                    "%s: %s conflicting overlapping values for sensor %s, "
-                    "keeping existing data, first timestamp: %s",
+                    "%s: sensor %s has impossibly overlapping timestamps with existing data",
                     source,
-                    conflict_count,
                     sensor,
-                    first_conflict,
                 )
-                raise ValueError(f"Conflicting overlapping values for sensor {sensor} in {source}")
 
             for column, values in sensor_dict.items():
                 existing[column].extend(values[overlap_index:])
@@ -212,7 +232,7 @@ class ESPRecordConverter:
         # Patches the timestamps in case of a reboot
 
         if UTC_DESC not in chunk:
-            logging.error("UTCTIME subscription not found in chunk, cannot patch timestamps")
+            logging.warning("UTCTIME subscription not found in chunk")
 
             boot_id = -1
 
@@ -226,11 +246,13 @@ class ESPRecordConverter:
             rel_corr, utc_corr = self._time_corrections[boot_id]
 
         else:
-            logging.error(
-                "No time correction found for boot ID %s, using uncorrected timestamps",
-                boot_id,
-            )
-            return
+            if boot_id != -1:
+                logging.error(
+                    "No time correction found for boot ID %s",
+                    boot_id,
+                )
+
+            return False
 
         # Patch the timestamps
         if rel_corr != 0:
@@ -238,6 +260,8 @@ class ESPRecordConverter:
                 sensor_dict["timestamps"] = [t + rel_corr for t in sensor_dict["timestamps"]]
         if utc_corr != 0:
             chunk[UTC_DESC][UTC_DESC] = [t + utc_corr for t in chunk[UTC_DESC][UTC_DESC]]
+
+        return True
 
     async def _read_data_async(self):
         logging.info("Reading record data from %s", self.record_path)
