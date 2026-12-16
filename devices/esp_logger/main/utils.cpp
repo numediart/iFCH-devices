@@ -10,6 +10,7 @@
 #include "ble_com.h"
 
 #include <cstdlib>
+#include <freertos/semphr.h>
 
 static bool readNullTerminatedField(const uint8_t *buffer, uint8_t len, uint8_t *offset, const char **field)
 {
@@ -168,10 +169,59 @@ typedef struct
 static QueueHandle_t blink_queue = nullptr;
 static TaskHandle_t blink_task_handle = nullptr;
 static TaskHandle_t waiting_for_blink_task = nullptr;
+static bool blink_queue_open = false;
 
 static QueueHandle_t log_queue = nullptr;
 static TaskHandle_t log_task_handle = nullptr;
 static TaskHandle_t waiting_for_log_task = nullptr;
+static bool log_queue_open = false;
+
+static SemaphoreHandle_t blink_queue_mutex = nullptr;
+static SemaphoreHandle_t log_queue_mutex = nullptr;
+
+enum class QueueSendResult
+{
+    SENT,
+    UNAVAILABLE,
+    BUSY,
+    FULL
+};
+
+static QueueSendResult sendToQueue(SemaphoreHandle_t mutex, QueueHandle_t &queue, bool &open, const void *entry)
+{
+    if (mutex == nullptr)
+    {
+        return QueueSendResult::UNAVAILABLE;
+    }
+    if (xSemaphoreTake(mutex, 0) != pdTRUE)
+    {
+        return QueueSendResult::BUSY;
+    }
+
+    QueueSendResult result = QueueSendResult::UNAVAILABLE;
+    if (open && queue != nullptr)
+    {
+        result = xQueueSend(queue, entry, 0) == pdPASS ? QueueSendResult::SENT : QueueSendResult::FULL;
+    }
+    xSemaphoreGive(mutex);
+    return result;
+}
+
+static void reportQueueSendFailure(const char *tag, QueueSendResult result)
+{
+    if (result == QueueSendResult::UNAVAILABLE)
+    {
+        ESP_LOGE(tag, "Queue unavailable, entry discarded");
+    }
+    else if (result == QueueSendResult::BUSY)
+    {
+        ESP_LOGE(tag, "Queue mutex busy, entry discarded");
+    }
+    else if (result == QueueSendResult::FULL)
+    {
+        ESP_LOGE(tag, "Queue full, entry discarded");
+    }
+}
 
 // Task function for processing log queue
 static void log_task(void *params)
@@ -311,13 +361,22 @@ static void blink_task(void *params)
 // Function to gracefully shutdown the log task
 void shutdownLogTask(uint32_t timeout_ms)
 {
-    if (log_task_handle == nullptr)
+    if (log_queue_mutex == nullptr)
     {
+        ESP_LOGW("shutdownLogTask", "Queue mutex not initialized");
+        return;
+    }
+
+    xSemaphoreTake(log_queue_mutex, portMAX_DELAY);
+    if (!log_queue_open || log_task_handle == nullptr)
+    {
+        xSemaphoreGive(log_queue_mutex);
         ESP_LOGW("shutdownLogTask", "Log task not running");
         return;
     }
 
     ESP_LOGI("shutdownLogTask", "Requesting log task shutdown");
+    log_queue_open = false;
 
     // Store current task handle so log task can notify us
     waiting_for_log_task = xTaskGetCurrentTaskHandle();
@@ -329,7 +388,12 @@ void shutdownLogTask(uint32_t timeout_ms)
         .message = "",
         .is_shutdown_cmd = true,
         .defer_timestamp = false};
-    xQueueSend(log_queue, &shutdown_cmd, 0);
+    BaseType_t result = xQueueSend(log_queue, &shutdown_cmd, 0);
+    xSemaphoreGive(log_queue_mutex);
+    if (result != pdPASS)
+    {
+        ESP_LOGE("shutdownLogTask", "Failed to queue shutdown command");
+    }
 
     // Wait for task completion notification
     uint32_t notification = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(timeout_ms));
@@ -353,23 +417,34 @@ void shutdownLogTask(uint32_t timeout_ms)
     }
 
     // Clean up resources
+    xSemaphoreTake(log_queue_mutex, portMAX_DELAY);
     if (log_queue != nullptr)
     {
         vQueueDelete(log_queue);
         log_queue = nullptr;
     }
+    xSemaphoreGive(log_queue_mutex);
 }
 
 // Function to gracefully shutdown the blink task
 void shutdownBlinkTask(uint32_t timeout_ms)
 {
-    if (blink_task_handle == nullptr)
+    if (blink_queue_mutex == nullptr)
     {
+        ESP_LOGW("shutdownBlinkTask", "Queue mutex not initialized");
+        return;
+    }
+
+    xSemaphoreTake(blink_queue_mutex, portMAX_DELAY);
+    if (!blink_queue_open || blink_task_handle == nullptr)
+    {
+        xSemaphoreGive(blink_queue_mutex);
         ESP_LOGW("shutdownBlinkTask", "Blink task not running");
         return;
     }
 
     ESP_LOGI("shutdownBlinkTask", "Requesting blink task shutdown");
+    blink_queue_open = false;
 
     // Store current task handle so blink task can notify us
     waiting_for_blink_task = xTaskGetCurrentTaskHandle();
@@ -382,7 +457,12 @@ void shutdownBlinkTask(uint32_t timeout_ms)
         .b_val = 0,
         .times = 0,
         .duration = 0};
-    xQueueSend(blink_queue, &shutdown_cmd, 0);
+    BaseType_t result = xQueueSend(blink_queue, &shutdown_cmd, 0);
+    xSemaphoreGive(blink_queue_mutex);
+    if (result != pdPASS)
+    {
+        ESP_LOGE("shutdownBlinkTask", "Failed to queue shutdown command");
+    }
 
     // Wait for task completion notification
     uint32_t notification = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(timeout_ms));
@@ -404,21 +484,17 @@ void shutdownBlinkTask(uint32_t timeout_ms)
     }
 
     // Clean up resources
+    xSemaphoreTake(blink_queue_mutex, portMAX_DELAY);
     if (blink_queue != nullptr)
     {
         vQueueDelete(blink_queue);
         blink_queue = nullptr;
     }
+    xSemaphoreGive(blink_queue_mutex);
 }
 
 void ledWrite(uint8_t r_val, uint8_t g_val, uint8_t b_val)
 {
-    if (blink_queue == nullptr)
-    {
-        logError("ledWrite", "Blink queue not initialized");
-        return;
-    }
-
     // Prepare blink parameters
     blink_params_t params = {
         .shutdown = false,
@@ -429,10 +505,14 @@ void ledWrite(uint8_t r_val, uint8_t g_val, uint8_t b_val)
         .duration = 0};
 
     // Try to queue the blink request
-    BaseType_t result = xQueueSend(blink_queue, &params, 0); // Don't block
-    if (result != pdPASS)
+    QueueSendResult result = sendToQueue(blink_queue_mutex, blink_queue, blink_queue_open, &params);
+    if (result == QueueSendResult::UNAVAILABLE)
     {
-        ESP_LOGW("ledWrite", "Blink queue is full, request discarded");
+        logError("ledWrite", "Blink queue not initialized");
+    }
+    else if (result != QueueSendResult::SENT)
+    {
+        reportQueueSendFailure("ledWrite", result);
     }
     else
     {
@@ -455,12 +535,6 @@ void ledWrite(bool enable)
 
 void blink(uint8_t r_val, uint8_t g_val, uint8_t b_val, uint8_t times, uint32_t duration)
 {
-    if (blink_queue == nullptr)
-    {
-        logError("blink", "Blink queue not initialized");
-        return;
-    }
-
     // Prepare blink parameters
     blink_params_t params = {
         .shutdown = false,
@@ -471,10 +545,14 @@ void blink(uint8_t r_val, uint8_t g_val, uint8_t b_val, uint8_t times, uint32_t 
         .duration = duration};
 
     // Try to queue the blink request
-    BaseType_t result = xQueueSend(blink_queue, &params, 0); // Don't block
-    if (result != pdPASS)
+    QueueSendResult result = sendToQueue(blink_queue_mutex, blink_queue, blink_queue_open, &params);
+    if (result == QueueSendResult::UNAVAILABLE)
     {
-        ESP_LOGW("blink", "Blink queue is full, request discarded");
+        logError("blink", "Blink queue not initialized");
+    }
+    else if (result != QueueSendResult::SENT)
+    {
+        reportQueueSendFailure("blink", result);
     }
     else
     {
@@ -559,10 +637,12 @@ static i2c_master_bus_handle_t setupI2C()
 // Initialize the log queue and task
 static void initLogTask(void)
 {
+    xSemaphoreTake(log_queue_mutex, portMAX_DELAY);
     // Create the queue
     log_queue = xQueueCreate(LOG_QUEUE_SIZE, sizeof(log_entry_t));
     if (log_queue == nullptr)
     {
+        xSemaphoreGive(log_queue_mutex);
         ESP_LOGE("initLogTask", "Failed to create log queue");
         errorReset();
         return;
@@ -585,10 +665,13 @@ static void initLogTask(void)
         log_queue = nullptr;
         log_task_handle = nullptr;
 
+        xSemaphoreGive(log_queue_mutex);
         errorReset();
     }
     else
     {
+        log_queue_open = true;
+        xSemaphoreGive(log_queue_mutex);
         ESP_LOGI("initLogTask", "Log queue and task initialized");
     }
 }
@@ -596,10 +679,12 @@ static void initLogTask(void)
 // Initialize the blink queue and task
 static void initBlinkTask(void)
 {
+    xSemaphoreTake(blink_queue_mutex, portMAX_DELAY);
     // Create the queue
     blink_queue = xQueueCreate(BLINK_QUEUE_SIZE, sizeof(blink_params_t));
     if (blink_queue == nullptr)
     {
+        xSemaphoreGive(blink_queue_mutex);
         ESP_LOGE("initBlinkQueue", "Failed to create blink queue");
         errorReset();
         return;
@@ -622,10 +707,13 @@ static void initBlinkTask(void)
         blink_queue = nullptr;
         blink_task_handle = nullptr;
 
+        xSemaphoreGive(blink_queue_mutex);
         errorReset();
     }
     else
     {
+        blink_queue_open = true;
+        xSemaphoreGive(blink_queue_mutex);
         ESP_LOGI("initBlinkQueue", "Blink queue and task initialized");
     }
 }
@@ -633,6 +721,15 @@ static void initBlinkTask(void)
 void setupBoard()
 {
     ESP_LOGI("setupBoard", "Setting up ESP board peripherals");
+
+    log_queue_mutex = xSemaphoreCreateMutex();
+    blink_queue_mutex = xSemaphoreCreateMutex();
+    if (log_queue_mutex == nullptr || blink_queue_mutex == nullptr)
+    {
+        ESP_LOGE("setupBoard", "Failed to create queue mutexes");
+        esp_restart();
+        return;
+    }
 
     initLogTask();
 
@@ -662,41 +759,54 @@ void logBleNotif(const uint8_t type, const uint8_t reference, const uint8_t code
              type, reference, code, status);
     log_entry.message[sizeof(log_entry.message) - 1] = '\0';
 
-    BaseType_t result = xQueueSend(log_queue, &log_entry, 0);
-    if (result != pdPASS)
+    QueueSendResult result = sendToQueue(log_queue_mutex, log_queue, log_queue_open, &log_entry);
+    if (result != QueueSendResult::SENT)
     {
-        ESP_LOGW("logBleNotif", "Log queue is full, entry discarded");
+        reportQueueSendFailure("logBleNotif", result);
     }
 }
 
 void logMessage(const char *type, const char *tag, const char *message)
 {
-    if (log_queue != nullptr)
+    if (log_queue_mutex == nullptr)
     {
+        reportQueueSendFailure("logMessage", QueueSendResult::UNAVAILABLE);
+        return;
+    }
+    if (xSemaphoreTake(log_queue_mutex, 0) != pdTRUE)
+    {
+        reportQueueSendFailure("logMessage", QueueSendResult::BUSY);
+        return;
+    }
+    bool available = log_queue_open && log_queue != nullptr;
+    xSemaphoreGive(log_queue_mutex);
+    if (!available)
+    {
+        reportQueueSendFailure("logMessage", QueueSendResult::UNAVAILABLE);
+        return;
+    }
 
-        uint32_t logTime = getUNIXTime();
-        std::string stag = std::string(type) + ":" + std::to_string(logTime) + ":" + std::string(tag);
+    uint32_t logTime = getUNIXTime();
+    std::string stag = std::string(type) + ":" + std::to_string(logTime) + ":" + std::string(tag);
 
-        log_entry_t log_entry = {};
-        log_entry.is_shutdown_cmd = false;
-        log_entry.defer_timestamp = false;
+    log_entry_t log_entry = {};
+    log_entry.is_shutdown_cmd = false;
+    log_entry.defer_timestamp = false;
 
-        // Copy type, tag and message safely
-        strncpy(log_entry.type, type, sizeof(log_entry.type) - 1);
-        log_entry.type[sizeof(log_entry.type) - 1] = '\0';
+    // Copy type, tag and message safely
+    strncpy(log_entry.type, type, sizeof(log_entry.type) - 1);
+    log_entry.type[sizeof(log_entry.type) - 1] = '\0';
 
-        strncpy(log_entry.tag, stag.c_str(), sizeof(log_entry.tag) - 1);
-        log_entry.tag[sizeof(log_entry.tag) - 1] = '\0';
+    strncpy(log_entry.tag, stag.c_str(), sizeof(log_entry.tag) - 1);
+    log_entry.tag[sizeof(log_entry.tag) - 1] = '\0';
 
-        strncpy(log_entry.message, message, sizeof(log_entry.message) - 1);
-        log_entry.message[sizeof(log_entry.message) - 1] = '\0';
+    strncpy(log_entry.message, message, sizeof(log_entry.message) - 1);
+    log_entry.message[sizeof(log_entry.message) - 1] = '\0';
 
-        // Try to queue the log entry (don't block)
-        BaseType_t result = xQueueSend(log_queue, &log_entry, 0);
-        if (result != pdPASS)
-        {
-            ESP_LOGW("logMessage", "Log queue is full, entry discarded");
-        }
+    QueueSendResult result = sendToQueue(log_queue_mutex, log_queue, log_queue_open, &log_entry);
+    if (result != QueueSendResult::SENT)
+    {
+        reportQueueSendFailure("logMessage", result);
     }
 }
 
