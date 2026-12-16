@@ -616,8 +616,8 @@ void IfchGattClient::handleIncomingCommand(const wb::Array<uint8> &commandData)
     {
         DEBUGLOG("Commands::CLEAR_LOGS. reference: %d", reference);
 
-        // Cannot clear logs if logging or fetching
-        if (mDataloggerTransitionPending || mDataLoggerState == WB_RES::DataLoggerStateValues::DATALOGGER_LOGGING || mLogFetchInProgress)
+        // Cannot clear logs if logging or fetching or listing
+        if (mDataloggerTransitionPending || mDataLoggerState == WB_RES::DataLoggerStateValues::DATALOGGER_LOGGING || mLogFetchInProgress || mLogListInProgress)
         {
             // 409: Conflict
             uint8_t errorMsg[] = {Responses::COMMAND_RESULT, reference, Codes::CONFLICT, Status::ERROR};
@@ -765,7 +765,7 @@ void IfchGattClient::handleIncomingCommand(const wb::Array<uint8> &commandData)
             return;
         }
 
-        if (mDataloggerTransitionPending || mDataLoggerState == WB_RES::DataLoggerStateValues::DATALOGGER_LOGGING || mLogFetchInProgress)
+        if (mDataloggerTransitionPending || mDataLoggerState == WB_RES::DataLoggerStateValues::DATALOGGER_LOGGING || mLogFetchInProgress || mLogListInProgress)
         {
             // 409: Conflict
             uint8_t errorMsg[] = {Responses::COMMAND_RESULT, reference, Codes::CONFLICT, Status::ERROR};
@@ -835,12 +835,50 @@ void IfchGattClient::handleIncomingCommand(const wb::Array<uint8> &commandData)
     {
         DEBUGLOG("Commands::PAUSE_LOG. reference: %d", reference);
 
+        if (pData != nullptr && dataLen != sizeof(uint16_t))
+        {
+            // 400: Bad request
+            uint8_t errorMsg[] = {Responses::COMMAND_RESULT, reference, Codes::BAD_REQUEST, Status::ERROR};
+            asyncPutIndicate(mResponseCharResource, AsyncRequestOptions(NULL, 0, true), errorMsg, sizeof(errorMsg));
+            return;
+        }
+
         if (mDataloggerTransitionPending)
         {
             DEBUGLOG("Datalogger transition already pending");
             uint8_t errorMsg[] = {Responses::COMMAND_RESULT, reference, Codes::CONFLICT, Status::ERROR};
             asyncPutIndicate(mResponseCharResource, AsyncRequestOptions(NULL, 0, true), errorMsg, sizeof(errorMsg));
             return;
+        }
+
+        // Check that there is something to subscribe to when resuming
+        size_t count = 0;
+        for (size_t i = 0; i < MAX_LOGSUB_COUNT; i++)
+        {
+            if (mLogSubs[i].clientReference != 0 &&
+                strnlen(mLogSubs[i].path, sizeof(mLogSubs[i].path)) > 0)
+            {
+                count++;
+            }
+        }
+
+        if (count == 0)
+        {
+            // 403: forbidden
+            uint8_t respError[] = {Responses::COMMAND_RESULT, reference, Codes::FORBIDDEN, Status::ERROR};
+            asyncPutIndicate(mResponseCharResource, AsyncRequestOptions(NULL, 0, true), respError, sizeof(respError));
+
+            // We return here to avoid pausing logging with no subscriptions
+            return;
+        }
+
+        if (pData != nullptr)
+        {
+            uint16_t rotationInterval = 0;
+            memcpy(&rotationInterval, pData, sizeof(uint16_t));
+
+            // Convert minutes to milliseconds
+            mLogRotationInterval = (uint32_t)rotationInterval * 60 * 1000;
         }
 
         mLogPaused = true;
@@ -905,7 +943,7 @@ void IfchGattClient::handleIncomingCommand(const wb::Array<uint8> &commandData)
         DEBUGLOG("Commands::RESET. reference: %d", reference);
 
         // Cannot reset if logging (bug) or fetching
-        if (mDataloggerTransitionPending || mDataLoggerState == WB_RES::DataLoggerStateValues::DATALOGGER_LOGGING || mLogFetchInProgress)
+        if (mDataloggerTransitionPending || mDataLoggerState == WB_RES::DataLoggerStateValues::DATALOGGER_LOGGING || mLogFetchInProgress || mLogListInProgress)
         {
             // 409: Conflict
             uint8_t errorMsg[] = {Responses::COMMAND_RESULT, reference, Codes::CONFLICT, Status::ERROR};
@@ -1753,6 +1791,33 @@ void IfchGattClient::tryResumePausedLog()
         DEBUGLOG("Cannot resume log - previous resume rotation is still pending");
         return;
     }
+
+    // Update the datalogger configuration (in case the log subs have changed)
+    WB_RES::DataLoggerConfig ldConfig;
+    WB_RES::DataEntry entries[MAX_LOGSUB_COUNT];
+    size_t count = 0;
+    for (size_t i = 0; i < MAX_LOGSUB_COUNT; i++)
+    {
+        DEBUGLOG("ref: %d, resource: %u, path: %s", mLogSubs[i].clientReference, mLogSubs[i].path);
+
+        if (mLogSubs[i].clientReference != 0 &&
+            strnlen(mLogSubs[i].path, sizeof(mLogSubs[i].path)) > 0)
+        {
+            DEBUGLOG("Add path to config: %s", mLogSubs[i].path);
+            entries[count++].path = mLogSubs[i].path;
+        }
+    }
+
+    // No logs subscribed
+    if (count == 0)
+    {
+        DEBUGLOG("Cannot resume log - no log subscriptions found");
+        return;
+    }
+
+    // Set new config
+    ldConfig.dataEntries.dataEntry = wb::MakeArray<WB_RES::DataEntry>(entries, count);
+    asyncPut(WB_RES::LOCAL::MEM_DATALOGGER_CONFIG(), AsyncRequestOptions::Empty, ldConfig);
 
     // Rotate the log file before resuming
     wb::Result result = asyncPost(WB_RES::LOCAL::MEM_LOGBOOK_ENTRIES(),

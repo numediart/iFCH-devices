@@ -17,6 +17,8 @@ ECG_125 = bytearray("/Meas/ECG/125", "utf-8")
 ECG_200 = bytearray("/Meas/ECG/200", "utf-8")
 ACC_13 = bytearray("/Meas/Acc/13", "utf-8")
 INVALID_PATH = bytearray("/Invalid/Path", "utf-8")
+BLE_TIMEOUT = 2
+BATTERY_TIMEOUT = 10
 
 
 @pytest.fixture(scope="session")
@@ -42,11 +44,12 @@ async def run_test_command(
     expected: StatusCodes | list[StatusCodes],
     client_ref=None,
     data: bytes | None = None,
+    timeout: float = BLE_TIMEOUT,
 ):
     """Send one command and assert returned status code."""
     if client_ref is None:
         client_ref = min(command.value + 10, 255)
-    _, code, data_rx = await client.send_and_wait(command, client_ref, data)
+    _, code, data_rx = await client.send_and_wait(command, client_ref, data, timeout=timeout)
 
     if isinstance(expected, StatusCodes):
         assert code == expected
@@ -90,7 +93,9 @@ async def test_set_utc_time(client):
 
 async def test_battery(client):
     """Verify GET_BATTERY returns success."""
-    await run_test_command(client, Commands.GET_BATTERY, StatusCodes.OK_200)
+    await run_test_command(
+        client, Commands.GET_BATTERY, StatusCodes.OK_200, timeout=BATTERY_TIMEOUT
+    )
 
 
 async def test_reset(client):
@@ -231,7 +236,7 @@ async def test_datalogger(client):
     await run_test_command(
         client,
         Commands.PAUSE_LOG,
-        StatusCodes.OK_202,
+        StatusCodes.ERROR_403,
     )
 
     await run_test_command(
@@ -264,6 +269,33 @@ async def test_datalogger(client):
     await run_test_command(
         client,
         Commands.START_LOG,
+        StatusCodes.ERROR_400,
+        data=(1).to_bytes(4, byteorder="little"),
+    )
+
+    await run_test_command(
+        client,
+        Commands.START_LOG,
+        StatusCodes.OK_200,
+        data=(1).to_bytes(2, byteorder="little"),
+    )
+
+    await run_test_command(
+        client,
+        Commands.STOP_LOG,
+        StatusCodes.OK_200,
+    )
+
+    await run_test_command(
+        client,
+        Commands.PAUSE_LOG,
+        StatusCodes.OK_202,
+        data=(1).to_bytes(2, byteorder="little"),
+    )
+
+    await run_test_command(
+        client,
+        Commands.PAUSE_LOG,
         StatusCodes.ERROR_400,
         data=(1).to_bytes(4, byteorder="little"),
     )
@@ -314,15 +346,8 @@ async def test_datalogger(client):
 
     await run_test_command(
         client,
-        Commands.START_LOG,
-        StatusCodes.OK_200,
-        data=(1).to_bytes(2, byteorder="little"),
-    )
-
-    await run_test_command(
-        client,
         Commands.STOP_LOG,
-        StatusCodes.OK_200,
+        StatusCodes.OK_202,
     )
 
     await run_test_command(

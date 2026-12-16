@@ -516,12 +516,7 @@ bool fetchStep_()
         }
 
         // Fetch the Movesense log and save it to SD card
-        // Create a lambda to capture the parameters for retry_mov
-        auto movFetchLog_ = [recordFile, logId]()
-        {
-            return movFetchLog(recordFile, logId);
-        };
-        if (retry_mov(movFetchLog_, 3, GATT_DELAY).status != Status::SUCCESS)
+        if (movFetchLog(recordFile, logId).status != Status::SUCCESS)
         {
             logError("fetchStep_", "Failed to fetch Movesense log with ID: %d", logId);
             return false;

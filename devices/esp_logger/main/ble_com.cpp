@@ -1303,7 +1303,11 @@ Response movStopLog()
 Response movPauseLog()
 {
     logInfo("movPauseLog", "Sending pause log command to Movesense");
-    Response response = writeMovesenseCommand(Commands::PAUSE_LOG, Commands::PAUSE_LOG + REF_OFFSET_COMMAND, nullptr, 0);
+
+    uint8_t rotationIntervalBytes[2];
+    rotationIntervalBytes[0] = config.rotationIntervalMin & 0xFF;        // Lower byte
+    rotationIntervalBytes[1] = (config.rotationIntervalMin >> 8) & 0xFF; // Upper byte
+    Response response = writeMovesenseCommand(Commands::PAUSE_LOG, Commands::PAUSE_LOG + REF_OFFSET_COMMAND, rotationIntervalBytes, sizeof(rotationIntervalBytes));
 
     if (response.status != Status::SUCCESS)
     {
