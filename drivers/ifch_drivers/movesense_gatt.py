@@ -950,7 +950,9 @@ class MovesenseGatt:
                     success, _, payload = await self._wait_for_message(reference, log_queue=True)
 
                     if not success or not payload:
-                        logging.warning("Incomplete log fetch received")
+                        logging.warning(
+                            "Incomplete log fetch received after %d chunks", chunk_count
+                        )
                         return None
 
                     if len(payload) < 4:

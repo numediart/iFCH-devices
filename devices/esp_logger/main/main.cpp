@@ -164,48 +164,15 @@ void fetchLogic()
         {
             logError("fetchLogic", "Movesense not logging at fetch step start");
 
-            // Start by checking if UTC time was reset or not
-            // If so, it means the Movesense restarted and needs to be configured
-            uint32_t currentEpoch = getUNIXTime();
-            if (currentEpoch == 0)
+            // Reconfigure without reset to keep potential data
+            if (!configureMovesense(false))
             {
-                logError("fetchLogic", "Failed to get RTC time");
-                errorReset();
-                return;
-            }
-
-            uint32_t time;
-            int64_t utcTimeUs;
-            auto getTime_ = [&time, &utcTimeUs]()
-            {
-                return movGetTime(time, utcTimeUs);
-            };
-            if (retry_mov(getTime_, 3, GATT_DELAY).status != Status::SUCCESS)
-            {
-                logError("fetchLogic", "Failed to get Movesense time");
+                logError("fetchLogic", "Failed to configure Movesense after reset");
                 errorReset();
                 return;
             }
 
             vTaskDelay(pdMS_TO_TICKS(GATT_DELAY));
-
-            int64_t timeDiff = (int64_t)currentEpoch * 1000000LL - utcTimeUs;
-
-            // If UTC was reset on the Movesense, we set it again
-            if (timeDiff > UTC_RESET_THRESHOLD_US)
-            {
-                logError("fetchLogic", "Movesense reset detected");
-
-                // Configure without reset to keep potential data
-                if (!configureMovesense(false))
-                {
-                    logError("fetchLogic", "Failed to configure Movesense after reset");
-                    errorReset();
-                    return;
-                }
-
-                vTaskDelay(pdMS_TO_TICKS(GATT_DELAY));
-            }
         }
 
         // Fetch the data from Movesense

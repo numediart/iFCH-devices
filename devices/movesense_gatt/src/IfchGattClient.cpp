@@ -1204,9 +1204,6 @@ void IfchGattClient::onGetResult(wb::RequestId requestId,
 
     case WB_RES::LOCAL::MEM_LOGBOOK_BYID_LOGID_DATA::LID:
     {
-        const auto &stream = rResultData.convertTo<const wb::ByteStream &>();
-        DEBUGLOG("MEM_LOGBOOK_BYID_LOGID_DATA. resultCode: %d", resultCode);
-
         // TODO this would leave the logbook in an invalid state
         // if (mLogFetchReference == 0)
         // {
@@ -1240,12 +1237,18 @@ void IfchGattClient::onGetResult(wb::RequestId requestId,
             return;
         }
 
-        DEBUGLOG("Sending from get. size: %d", stream.length());
-
         // Only send data if the client is still connected
-        if (mLogFetchReference != 0 && stream.length() > 0)
+        if (mLogFetchReference != 0)
         {
-            handleSendingLogbookData(stream.data, stream.length());
+            const auto &stream = rResultData.convertTo<const wb::ByteStream &>();
+            DEBUGLOG("MEM_LOGBOOK_BYID_LOGID_DATA. resultCode: %d", resultCode);
+
+            DEBUGLOG("Sending from get. size: %d", stream.length());
+
+            if (stream.length() > 0)
+            {
+                handleSendingLogbookData(stream.data, stream.length());
+            }
         }
 
         if (resultCode == wb::HTTP_CODE_CONTINUE)
@@ -1678,7 +1681,6 @@ void IfchGattClient::clearLogSubs()
         mLogSubs[i].clientReference = 0;
         memset(mLogSubs[i].path, 0, sizeof(mLogSubs[i].path));
     }
-    mLogPaused = false;
 }
 
 void IfchGattClient::enterLowPowerMode()

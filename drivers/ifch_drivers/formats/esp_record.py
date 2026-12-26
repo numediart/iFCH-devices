@@ -189,7 +189,8 @@ class ESPRecordConverter:
 
                 if missing_count:
                     logging.error(
-                        "%s: %s unmatched overlapping timestamps for sensor %s discarded, first: %s",
+                        "%s: %s unmatched overlapping timestamps for sensor %s discarded,"
+                        " first: %s",
                         source,
                         missing_count,
                         sensor,

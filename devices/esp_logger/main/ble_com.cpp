@@ -411,7 +411,7 @@ Response waitForMovesenseResponse(uint8_t reference, uint8_t *response_data = NU
                 // No additional data
                 else if (response_length != NULL)
                 {
-                    response_length = 0;
+                    *response_length = 0;
                 }
 
                 // Return true if the response was successful
@@ -498,7 +498,7 @@ static int gap_event_callback(struct ble_gap_event *event, void *arg)
     // Disconnection event
     case BLE_GAP_EVENT_DISCONNECT:
     {
-        ESP_LOGI("BLE_GAP_EVENT_DISCONNECT", "disconnect; reason=%d ", event->disconnect.reason);
+        logInfo("BLE_GAP_EVENT_DISCONNECT", "disconnect; reason=%d ", event->disconnect.reason);
         isMovesenseConnected = false;
 
         return 0;

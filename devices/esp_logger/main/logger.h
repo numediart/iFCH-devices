@@ -26,8 +26,7 @@ bool configureMovesense(bool doReset);
 bool endMovesenseLogging();
 
 // Saves a checkpoint with the current battery levels and timestamps
-// Sets the current epoch to the saved timestamp
-bool saveCheckpoint(uint32_t &currentEpoch);
+bool saveCheckpoint();
 
 // Read the starting timestamp of a Movesense record
 uint32_t readRecordTime(std::string path);

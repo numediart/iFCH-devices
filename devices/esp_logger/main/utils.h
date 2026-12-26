@@ -33,8 +33,8 @@
 
 #define RESET_TIMEOUT_MS 2000
 
-#define BLINK_QUEUE_SIZE 10
-#define LOG_QUEUE_SIZE 10
+#define BLINK_QUEUE_SIZE 8
+#define LOG_QUEUE_SIZE 16
 #define LOG_BUFFER_SIZE 256
 
 // Write RGB values to the LED

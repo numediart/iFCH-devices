@@ -321,9 +321,9 @@ bool stopStreamDumpTask()
     // On failure notification
     if (notification != 0)
     {
-        logError("startStreamDumpTask", "Stream dump task failed to stop");
+        logError("stopStreamDumpTask", "Stream dump task failed to stop cleanly");
 
-        return false;
+        return true; // Task stopped, but the Movesense was not responsive
     }
 
     ESP_LOGI("stopStreamDumpTask", "Stream dump task stopped gracefully");
@@ -355,7 +355,7 @@ Response getMovesenseLastLogId(uint32_t &logId)
     return response;
 }
 
-bool saveCheckpoint(uint32_t &currentEpoch)
+bool saveCheckpoint()
 {
     std::string recordDir = std::format(MOUNT_POINT "/{:03}", record.id);
     if (!exists(recordDir))
@@ -382,7 +382,7 @@ bool saveCheckpoint(uint32_t &currentEpoch)
         return false;
     }
 
-    currentEpoch = getUNIXTime();
+    uint32_t currentEpoch = getUNIXTime();
     if (currentEpoch == 0)
     {
         logError("saveCheckpoint", "Failed to get RTC time");
@@ -424,7 +424,7 @@ bool saveCheckpoint(uint32_t &currentEpoch)
 
     int ret = fputs(json_str, f);
 
-    if (ret > 0)
+    if (ret < 0)
     {
         logError("saveCheckpoint", "Failed to write checkpoint file");
         errorReset();
@@ -470,7 +470,7 @@ bool preFetchStep_()
     }
 
     // Start by checkpointing
-    if (!saveCheckpoint(record.lastFetch))
+    if (!saveCheckpoint())
     {
         logError("preFetchStep_", "Failed to save checkpoint before ending logging");
         return false;
@@ -490,9 +490,9 @@ bool fetchStep_()
     {
         return getMovesenseLastLogId(maxLogId);
     };
-    if (!retry_mov(getMovesenseLastLogId_, 3, GATT_DELAY).status == Status::SUCCESS)
+    if (retry_mov(getMovesenseLastLogId_, 3, GATT_DELAY).status != Status::SUCCESS)
     {
-        logError("preFetchStep_", "Failed to get Movesense last log ID");
+        logError("fetchStep_", "Failed to get Movesense last log ID");
         return false;
     }
 
@@ -565,14 +565,14 @@ bool configureMovesense(bool doReset)
     // Subscribe to Movesense logs
     if (movSubLogs().status != Status::SUCCESS)
     {
-        logError("startMovesenseLogging_", "Failed to subscribe to Movesense logs");
+        logError("configureMovesense", "Failed to subscribe to Movesense logs");
         return false;
     }
 
     uint32_t currentEpoch = getUNIXTime();
     if (currentEpoch == 0)
     {
-        logError("startMovesenseLogging_", "Failed to get RTC time");
+        logError("configureMovesense", "Failed to get RTC time");
         return false;
     }
 
@@ -580,7 +580,7 @@ bool configureMovesense(bool doReset)
 
     if (movSetUTCTime(currentEpoch * 1000000LL).status != Status::SUCCESS)
     {
-        logError("startMovesenseLogging_", "Failed to set Movesense UTC time");
+        logError("configureMovesense", "Failed to set Movesense UTC time");
         return false;
     }
 
@@ -599,15 +599,20 @@ bool startMovesenseLogging_()
         return false;
     }
 
-    uint32_t currentEpoch;
     // Save the starting timestamps and battery levels checkpoint
-    if (!saveCheckpoint(currentEpoch))
+    if (!saveCheckpoint())
     {
         logError("startMovesenseLogging_", "Failed to save checkpoint before starting logging");
         return false;
     }
 
     // Set the last fetch time to the current epoch (starting point)
+    uint32_t currentEpoch = getUNIXTime();
+    if (currentEpoch == 0)
+    {
+        logError("startMovesenseLogging_", "Failed to get RTC time");
+        return false;
+    }
     record.lastFetch = currentEpoch;
 
     vTaskDelay(pdMS_TO_TICKS(GATT_DELAY));
@@ -912,6 +917,17 @@ bool fetchMovesenseData()
         retry(saveRecordState, 3, GATT_DELAY);
         return false;
     }
+    //
+    // Set the last fetch time to the current epoch
+    uint32_t currentEpoch = getUNIXTime();
+    if (currentEpoch == 0)
+    {
+        logError("fetchMovesenseData", "Failed to get RTC time");
+        retry_mov(movStartLog, 3, GATT_DELAY);
+        retry(stopStreamDumpTask, 3, GATT_DELAY);
+        return false;
+    }
+    record.lastFetch = currentEpoch;
 
     // Save the record state to the persistent memory
     if (!retry(saveRecordState, 3, GATT_DELAY))
