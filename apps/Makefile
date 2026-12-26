@@ -4,7 +4,8 @@ APPS := ecg_viewer esp_logger movesense_logger multi_movesense
 DIST_DIR := dist
 BUILD_DIR := build
 
-app_version = $(shell sed -n 's/^__version__ = "\([^"]*\)"/\1/p' $(1)/src/__init__.py)
+app_version = $(shell uv run python -c "import re; m = re.search(r'^__version__\s*=\s*[\x22\x27]([^\x22\x27]+)', open('$(1)/src/__init__.py').read(), re.M); print(m.group(1) if m else '')")
+
 ECG_VIEWER_VERSION := $(call app_version,ecg_viewer)
 ESP_LOGGER_VERSION := $(call app_version,esp_logger)
 MOVESENSE_LOGGER_VERSION := $(call app_version,movesense_logger)
@@ -15,7 +16,7 @@ ifeq ($(OS),Windows_NT)
     DETECTED_OS := Windows
     RM := cmd /C del /F /Q
     RMDIR := cmd /C rmdir /S /Q
-    MKDIR := cmd /C if not exist
+    MKDIR := cmd /C mkdir
     COPY := cmd /C copy /Y
     NPROC := $(NUMBER_OF_PROCESSORS)
     DATA_SEP := ;
@@ -46,28 +47,28 @@ all: $(APPS)
 ecg_viewer:
 	@echo "Building iFCH ECG Viewer..."
 	$(call REMOVE_EXE,ecg_viewer,iFCH_H5_ECG_Viewer)
-	@test -n "$(ECG_VIEWER_VERSION)" || { echo "Version not found in ecg_viewer/src/__init__.py"; exit 1; }
+	$(if $(ECG_VIEWER_VERSION),,$(error Version not found in ecg_viewer/src/__init__.py))
 	cd ecg_viewer && uv run pyinstaller --onefile --windowed $(ADD_DATA) --name iFCH_H5_ECG_Viewer_v$(ECG_VIEWER_VERSION) main.py
 	@echo "✓ iFCH ECG Viewer built"
 
 esp_logger:
 	@echo "Building iFCH ESP Logger..."
 	$(call REMOVE_EXE,esp_logger,iFCH_ESP_Logger_Control)
-	@test -n "$(ESP_LOGGER_VERSION)" || { echo "Version not found in esp_logger/src/__init__.py"; exit 1; }
+	$(if $(ESP_LOGGER_VERSION),,$(error Version not found in esp_logger/src/__init__.py))
 	cd esp_logger && uv run pyinstaller --onefile --windowed --collect-all esptool $(ADD_DATA) --name iFCH_ESP_Logger_Control_v$(ESP_LOGGER_VERSION) main.py
 	@echo "✓ iFCH ESP Logger built"
 
 movesense_logger:
 	@echo "Building iFCH Movesense Logger..."
 	$(call REMOVE_EXE,movesense_logger,iFCH_Movesense_Logger)
-	@test -n "$(MOVESENSE_LOGGER_VERSION)" || { echo "Version not found in movesense_logger/src/__init__.py"; exit 1; }
+	$(if $(MOVESENSE_LOGGER_VERSION),,$(error Version not found in movesense_logger/src/__init__.py))
 	cd movesense_logger && uv run pyinstaller --onefile --windowed $(ADD_DATA) --name iFCH_Movesense_Logger_v$(MOVESENSE_LOGGER_VERSION) main.py
 	@echo "✓ iFCH Movesense Logger built"
 
 multi_movesense:
 	@echo "Building iFCH Multi Movesense..."
 	$(call REMOVE_EXE,multi_movesense,iFCH_Multi_Movesense_Streamer)
-	@test -n "$(MULTI_MOVESENSE_VERSION)" || { echo "Version not found in multi_movesense/src/__init__.py"; exit 1; }
+	$(if $(MULTI_MOVESENSE_VERSION),,$(error Version not found in multi_movesense/src/__init__.py))
 	cd multi_movesense && uv run pyinstaller --onefile --windowed $(ADD_DATA) --name iFCH_Multi_Movesense_Streamer_v$(MULTI_MOVESENSE_VERSION) main.py
 	@echo "✓ iFCH Multi Movesense built"
 
@@ -75,7 +76,7 @@ multi_movesense:
 dist: all
 	@echo "Collecting binaries to $(DIST_DIR)..."
 ifeq ($(OS),Windows_NT)
-	@$(MKDIR) "$(DIST_DIR)" $(MKDIR) "$(DIST_DIR)"
+	@if not exist "$(DIST_DIR)" $(MKDIR) "$(DIST_DIR)"
 	@for %%a in ($(APPS)) do @( \
 		if exist %%a\dist\*.exe ( \
 			echo   Copying %%a binaries... & \
